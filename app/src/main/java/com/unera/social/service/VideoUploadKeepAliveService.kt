@@ -40,7 +40,7 @@ class VideoUploadKeepAliveService : Service() {
         }
 
         val status = intent?.getStringExtra(EXTRA_STATUS)?.takeIf { it.isNotBlank() }
-            ?: "Uploading video in background..."
+            ?: "Uploading your post…"
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0)?.coerceIn(0, 100) ?: 0
         val notification = buildNotification(status, progress)
 
@@ -131,7 +131,7 @@ class VideoUploadKeepAliveService : Service() {
     private fun buildNotification(status: String, progress: Int): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Uploading video")
+            .setContentTitle("Uploading your post…")
             .setContentText(status)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

@@ -127,6 +127,39 @@ fun FeatheredApp(
     val context = LocalContext.current
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
     var showSplash by remember { mutableStateOf(true) }
+    var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            val action = pendingCallAction
+            pendingCallAction = null
+            action?.invoke()
+        } else {
+            pendingCallAction = null
+            Toast.makeText(context, "Microphone permission is required for calls.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val runWithCallPermissions: (isVideo: Boolean, action: () -> Unit) -> Unit = { isVideo, action ->
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (isVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.CAMERA)
+            }
+        }
+        if (needed.isEmpty()) {
+            action()
+        } else {
+            pendingCallAction = action
+            callPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
 
     LaunchedEffect(pendingIntent, uiState.isLoggedIn, uiState.isGuest) {
         if (pendingIntent != null && uiState.isLoggedIn && !uiState.isGuest) {
@@ -273,6 +306,14 @@ fun FeatheredApp(
         }
     }
     var lastRequestedCallPermId by remember { mutableStateOf<String?>(null) }
+    val liveSessionCoordinator = remember(context) {
+        com.unera.social.data.live.LiveSessionCoordinator(context.applicationContext)
+    }
+    DisposableEffect(liveSessionCoordinator) {
+        onDispose {
+            liveSessionCoordinator.dismissSetupAndClose()
+        }
+    }
 
     LaunchedEffect(uiState.activeCall?.callId, uiState.activeCall?.phase) {
         val activeCall = uiState.activeCall
@@ -333,6 +374,11 @@ fun FeatheredApp(
     Box(modifier = Modifier.fillMaxSize()) {
         CompositionLocalProvider(
             LocalSmartNavigationController provides viewModel.navigationController,
+            com.unera.social.ui.components.LocalMusicPlaybackState provides com.unera.social.ui.components.MusicPlaybackUiState(
+                trackId = uiState.currentAudioTrack?.id,
+                isPlaying = uiState.isPlayingAudio,
+                isLoading = uiState.isAudioLoading
+            ),
             com.unera.social.ui.components.LocalSocialTextActions provides socialTextActions,
             com.unera.social.ui.components.LocalDirectUrlOpener provides { url ->
                 if (com.unera.social.data.LinkPreviewService.isSafePublicHttpUrl(url)) {
@@ -529,6 +575,8 @@ fun FeatheredApp(
                         GlobalAudioPlayer(
                             currentTrack = uiState.currentAudioTrack,
                             isPlaying = uiState.isPlayingAudio,
+                            isBuffering = uiState.isAudioLoading,
+                            onLoadingStateChanged = { viewModel.setAudioLoading(it) },
                             positionSeconds = uiState.audioPositionSeconds,
                             durationSeconds = uiState.audioDurationSeconds,
                             isExpanded = uiState.isPlayerExpanded,
@@ -661,6 +709,14 @@ fun FeatheredApp(
                         hasMore = uiState.hasMoreFeedPosts,
                         isLoadingMore = uiState.isLoadingMorePosts,
                         onOpenCreatePost = { viewModel.setShowCreatePostDialog(true) },
+                        onLiveClick = {
+                            if (uiState.isGuest || !uiState.isLoggedIn) {
+                                viewModel.openAuth("login")
+                            } else {
+                                val token = com.unera.social.data.UserSessionManager.getAuthToken(context)
+                                liveSessionCoordinator.openBroadcastSetup(uiState.currentUser, token)
+                            }
+                        },
                         onPhotoClick = { viewModel.setShowCreatePostDialog(true, "photo") },
                         onVideoClick = { viewModel.setShowCreatePostDialog(true, "video") },
                         onCreateEventClick = { viewModel.setShowCreateEventDialog(true) },
@@ -848,7 +904,12 @@ fun FeatheredApp(
                         },
                         onEditMessage = { convId, msgId, text -> viewModel.editChatMessage(convId, msgId, text) },
                         onDeleteMessage = { convId, msgId, deleteForEveryone -> viewModel.deleteChatMessage(convId, msgId, deleteForEveryone) },
-                        onStartCall = { user, mode -> viewModel.startCall(user, mode) },
+                        onStartCall = { user, mode ->
+                            val isVideo = mode.equals("video", ignoreCase = true)
+                            runWithCallPermissions(isVideo) {
+                                viewModel.startCall(user, mode)
+                            }
+                        },
                         onStartNewChat = { user -> viewModel.startConversationWithUser(user) },
                         onRefresh = { viewModel.refreshConversations() },
                         onViewProduct = { pid ->
@@ -1404,7 +1465,7 @@ fun FeatheredApp(
                     currentUser = uiState.currentUser,
                     onBack = { viewModel.setShowNotificationsOverlay(false) },
                     onProfileClick = { userId ->
-                        viewModel.setShowNotificationsOverlay(false)
+                        viewModel.setShowNotificationsOverlay(false, cancelNavigation = false)
                         viewModel.openUserProfileById(userId)
                     },
                     onOpenNotification = { notif ->
@@ -1956,19 +2017,43 @@ fun FeatheredApp(
         )
     }
 
-    // Active or Incoming Voice/Video Call Dialog
+    // Active or Incoming Voice/Video Call Dialog (real WebRTC)
     uiState.activeCall?.let { call ->
+        val localTrack by viewModel.callLocalVideoTrack.collectAsState()
+        val remoteTrack by viewModel.callRemoteVideoTrack.collectAsState()
+        val eglContext = remember(call.callId) { viewModel.callEglBaseContext }
+        val isVideo = call.mode.equals("video", ignoreCase = true)
+
         CallScreen(
             open = true,
             mode = CallMode.fromString(call.mode),
             phase = CallPhase.fromString(call.phase),
             peerName = call.peerName,
             peerAvatar = call.peerAvatar,
-            speakerOn = call.mode.equals("video", ignoreCase = true),
-            onAccept = { viewModel.acceptIncomingCall() },
+            localVideoTrack = localTrack,
+            remoteVideoTrack = remoteTrack,
+            eglBaseContext = eglContext,
+            micOn = call.micOn,
+            camOn = call.camOn,
+            speakerOn = call.speakerOn,
+            isFrontCamera = call.isFrontCamera,
+            connectionBadge = call.connectionBadge,
+            isRelayConnection = call.isRelayConnection,
+            isVideoPausedForAudio = call.isVideoPausedForAudio,
+            reconnectingMessage = call.reconnectingMessage,
+            qualityMode = com.unera.social.data.calls.CallQualityMode.fromId(call.qualityModeId),
+            onSelectQualityMode = { mode -> viewModel.setCallQualityMode(mode) },
+            onAccept = {
+                runWithCallPermissions(isVideo) {
+                    viewModel.acceptIncomingCall()
+                }
+            },
             onDecline = { viewModel.declineIncomingCall() },
             onHangup = { viewModel.hangupCall() },
-            onToggleMic = { /* Audio toggle handled inside CallScreen state */ },
+            onToggleMic = { viewModel.toggleCallMic() },
+            onToggleCam = { viewModel.toggleCallCam() },
+            onToggleSpeaker = { viewModel.toggleCallSpeaker() },
+            onFlipCamera = { viewModel.flipCallCamera() },
             subtitle = if (call.phase == "active") {
                 val mins = call.seconds / 60
                 val secs = call.seconds % 60
@@ -1976,6 +2061,13 @@ fun FeatheredApp(
             } else null
         )
     }
+
+    // Full-screen immersive Live Streaming overlay (broadcaster camera preview + viewer playback)
+    com.unera.social.ui.live.LiveStreamOverlayHost(
+        coordinator = liveSessionCoordinator,
+        currentUser = uiState.currentUser,
+        authToken = com.unera.social.data.UserSessionManager.getAuthToken(context)
+    )
 
     // Full screen image viewer matching web ImageViewer
     if (uiState.fullScreenImageViewerUrl != null) {

@@ -847,7 +847,7 @@ object MediaUploadHelper {
         userId: Long,
         onProgress: ((stage: String, progress: Float) -> Unit)? = null
     ): BackgroundImageUploadBundle? = withContext(Dispatchers.IO) {
-        onProgress?.invoke("Processing high-quality feed & thumbnail WebP...", 0.15f)
+        onProgress?.invoke("Uploading your post…", 0.15f)
         val token = UserSessionManager.getAuthToken(context)
         val (isAnimated, animatedMime) = detectAnimatedImage(context, uri)
         val (bitmap, _) = decodeAndOrientBitmap(context, uri)
@@ -891,7 +891,7 @@ object MediaUploadHelper {
             val (thumbBytes, thumbW, thumbH) = compressBitmapToWebp(bitmap, 420, 86)
 
             val ts = System.currentTimeMillis()
-            onProgress?.invoke("Uploading feed.$feedExt...", 0.45f)
+            onProgress?.invoke("Uploading your post…", 0.45f)
             val feedResp = uploadSingleFile(
                 fileBytes = feedBytes,
                 fileName = "bg_feed_$ts.$feedExt",
@@ -902,7 +902,7 @@ object MediaUploadHelper {
             )
             val feedUrl = extractUploadUrl(feedResp) ?: return@withContext null
 
-            onProgress?.invoke("Uploading thumb.webp...", 0.72f)
+            onProgress?.invoke("Uploading your post…", 0.72f)
             val thumbResp = uploadSingleFile(
                 fileBytes = thumbBytes,
                 fileName = "bg_thumb_$ts.webp",
@@ -1754,12 +1754,12 @@ object MediaUploadHelper {
         uri: Uri,
         onProgress: ((String, Float) -> Unit)? = null
     ): VideoUploadResult? = withContext(Dispatchers.IO) {
-        onProgress?.invoke("Extracting HD thumbnail...", 0.05f)
+        onProgress?.invoke("Uploading your post…", 0.05f)
         val meta = extractVideoThumbnail(context, uri)
 
         var thumbUrl: String? = null
         if (meta?.thumbnailBytes != null) {
-            onProgress?.invoke("Uploading thumbnail...", 0.15f)
+            onProgress?.invoke("Uploading your post…", 0.15f)
             val thumbExt = if (meta.mimeType == "image/jpeg") "jpg" else "webp"
             val thumbName = "thumb_${System.currentTimeMillis()}.$thumbExt"
             val thumbJson = uploadSingleFile(
@@ -1772,7 +1772,7 @@ object MediaUploadHelper {
         }
 
         // 1. Copy source URI to a local temporary cache file for reliable random access and hash calculation
-        onProgress?.invoke("Preparing video for analysis...", 0.20f)
+        onProgress?.invoke("Uploading your post…", 0.20f)
         val cacheDir = context.cacheDir
         val sourceTempFile = File(cacheDir, "source_input_${System.currentTimeMillis()}.mp4")
         try {
@@ -1820,7 +1820,7 @@ object MediaUploadHelper {
             // 3. Transcode 720p stream - ALWAYS generate, never skip!
             if (plan.target720 != null && sourceFile != null) {
                 val t720 = plan.target720
-                onProgress?.invoke("Compressing 720p stream...", 0.28f)
+                onProgress?.invoke("Uploading your post…", 0.28f)
                 var transcodeRes = transcodeVideoMedia3(
                     context = context,
                     inputFile = sourceFile,
@@ -1872,9 +1872,9 @@ object MediaUploadHelper {
                                 "\nDuration: ${verification.durationSec}s" +
                                 "\nSHA-256: ${verification.sha256}"
                         )
-                        onProgress?.invoke("Uploading verified 720p stream...", 0.45f)
+                        onProgress?.invoke("Uploading your post…", 0.45f)
                         url720 = uploadVideoFile(temp720File, "posts/videos/720p") { pct ->
-                            onProgress?.invoke("Uploading 720p stream...", 0.45f + (pct * 0.15f))
+                            onProgress?.invoke("Uploading your post…", 0.45f + (pct * 0.15f))
                         }
                         try { if (temp720File.exists()) temp720File.delete() } catch (_: Exception) {}
                     } else {
@@ -1893,7 +1893,7 @@ object MediaUploadHelper {
             // 4. Transcode 1080p stream - ALWAYS generate, never skip!
             if (plan.target1080 != null && sourceFile != null) {
                 val t1080 = plan.target1080
-                onProgress?.invoke("Compressing 1080p HD stream...", 0.62f)
+                onProgress?.invoke("Uploading your post…", 0.62f)
                 var transcodeRes = transcodeVideoMedia3(
                     context = context,
                     inputFile = sourceFile,
@@ -1945,9 +1945,9 @@ object MediaUploadHelper {
                                 "\nDuration: ${verification.durationSec}s" +
                                 "\nSHA-256: ${verification.sha256}"
                         )
-                        onProgress?.invoke("Uploading verified 1080p HD stream...", 0.77f)
+                        onProgress?.invoke("Uploading your post…", 0.77f)
                         url1080 = uploadVideoFile(temp1080File, "posts/videos/1080p") { pct ->
-                            onProgress?.invoke("Uploading 1080p HD stream...", 0.77f + (pct * 0.12f))
+                            onProgress?.invoke("Uploading your post…", 0.77f + (pct * 0.12f))
                         }
                         try { if (temp1080File.exists()) temp1080File.delete() } catch (_: Exception) {}
                     } else {
@@ -1964,14 +1964,14 @@ object MediaUploadHelper {
             }
 
             // 5. Upload untouched pristine original video to posts/videos/original
-            onProgress?.invoke("Uploading original video...", 0.90f)
+            onProgress?.invoke("Uploading your post…", 0.90f)
             originalUrl = if (sourceFile != null) {
                 uploadVideoFile(sourceFile, "posts/videos/original") { pct ->
-                    onProgress?.invoke("Uploading original video...", 0.90f + (pct * 0.09f))
+                    onProgress?.invoke("Uploading your post…", 0.90f + (pct * 0.09f))
                 }
             } else {
                 uploadVideoFromUri(context, uri, "posts/videos/original") { pct ->
-                    onProgress?.invoke("Uploading original video...", 0.90f + (pct * 0.09f))
+                    onProgress?.invoke("Uploading your post…", 0.90f + (pct * 0.09f))
                 }
             }
         } catch (ce: CancellationException) {
@@ -1997,7 +1997,7 @@ object MediaUploadHelper {
         val final720 = url720 ?: finalOriginal
         val final1080 = url1080 ?: final720
 
-        onProgress?.invoke("Video ready!", 1.0f)
+        onProgress?.invoke("Uploading your post…", 1.0f)
 
         android.util.Log.i(
             "FeatheredCompressor",
@@ -2052,9 +2052,9 @@ object MediaUploadHelper {
                 durationSec = vResult.durationSec
             )
         } else {
-            onProgress?.invoke("Optimizing & compressing image...", 30f)
+            onProgress?.invoke("Uploading your post…", 30f)
             val bundleResult = buildImageBundleAndUpload(context, uri) ?: return@withContext null
-            onProgress?.invoke("Image uploaded", 90f)
+            onProgress?.invoke("Uploading your post…", 90f)
 
             UploadedMediaResult(
                 originalUrl = bundleResult.originalUrl,

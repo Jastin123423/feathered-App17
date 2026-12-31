@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import coil.compose.AsyncImage
 import com.unera.social.data.FeatheredMediaCache
@@ -38,6 +39,14 @@ import com.unera.social.ui.theme.*
 import kotlinx.coroutines.delay
 
 private const val DEFAULT_MUSIC_COVER = "https://media.featheredsocial.site/task_01kftb3024ed7bm84gy6j485fh_1769336848_img_0.webp"
+
+data class MusicPlaybackUiState(
+    val trackId: String? = null,
+    val isPlaying: Boolean = false,
+    val isLoading: Boolean = false
+)
+
+val LocalMusicPlaybackState = staticCompositionLocalOf { MusicPlaybackUiState() }
 
 @Composable
 fun GlobalAudioPlayer(
@@ -55,6 +64,8 @@ fun GlobalAudioPlayer(
     downloadToast: String?,
     uploaderProfile: User? = null,
     totalPlays: Long = 0,
+    isBuffering: Boolean = false,
+    onLoadingStateChanged: (Boolean) -> Unit = {},
     onTogglePlay: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
@@ -84,6 +95,7 @@ fun GlobalAudioPlayer(
     val latestTrack by rememberUpdatedState(currentTrack)
     val latestOnTrackStarted by rememberUpdatedState(onTrackStarted)
     val latestOnPlaybackProgress by rememberUpdatedState(onPlaybackProgress)
+    val latestOnLoadingStateChanged by rememberUpdatedState(onLoadingStateChanged)
     val latestOnNext by rememberUpdatedState(onNext)
     val latestIsRepeat by rememberUpdatedState(isRepeat)
 
@@ -99,6 +111,7 @@ fun GlobalAudioPlayer(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isNowPlaying: Boolean) {
                 if (isNowPlaying) {
+                    latestOnLoadingStateChanged(false)
                     val active = latestTrack
                     val key = MusicPlaybackUtils.trackPlayKey(active.id, active.type)
                     if (playDeduplicator.shouldRecordPlay(key)) {
@@ -107,16 +120,28 @@ fun GlobalAudioPlayer(
                 }
             }
 
+            override fun onPlayerError(error: PlaybackException) {
+                latestOnLoadingStateChanged(false)
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        latestOnLoadingStateChanged(true)
+                    }
                     Player.STATE_READY -> {
+                        latestOnLoadingStateChanged(false)
                         val durSec = if (exoPlayer.duration > 0L) (exoPlayer.duration / 1000L).toInt() else 0
                         val posSec = (exoPlayer.currentPosition.coerceAtLeast(0L) / 1000L).toInt()
                         if (durSec > 0) {
                             latestOnPlaybackProgress(posSec, durSec)
                         }
                     }
+                    Player.STATE_IDLE -> {
+                        latestOnLoadingStateChanged(false)
+                    }
                     Player.STATE_ENDED -> {
+                        latestOnLoadingStateChanged(false)
                         if (!latestIsRepeat) {
                             latestOnNext()
                         }
@@ -142,6 +167,7 @@ fun GlobalAudioPlayer(
         val trackUrl = currentTrack.url.trim()
         if (trackUrl.isNotBlank() && trackUrl != "null") {
             try {
+                latestOnLoadingStateChanged(true)
                 exoPlayer.stop()
                 exoPlayer.clearMediaItems()
                 val mediaItem = MediaItem.fromUri(trackUrl)
@@ -152,8 +178,11 @@ fun GlobalAudioPlayer(
                     exoPlayer.play()
                 }
             } catch (e: Exception) {
+                latestOnLoadingStateChanged(false)
                 e.printStackTrace()
             }
+        } else {
+            latestOnLoadingStateChanged(false)
         }
     }
 
@@ -202,6 +231,7 @@ fun GlobalAudioPlayer(
     MiniAudioPlayerBar(
         track = currentTrack,
         isPlaying = isPlaying,
+        isLoading = isBuffering,
         isLiked = isLiked,
         uploaderProfile = uploaderProfile,
         onTogglePlay = onTogglePlay,
@@ -218,6 +248,7 @@ fun GlobalAudioPlayer(
         ExpandedAudioPlayerDialog(
             track = currentTrack,
             isPlaying = isPlaying,
+            isLoading = isBuffering,
             positionSeconds = positionSeconds,
             durationSeconds = durationSeconds,
             isLiked = isLiked,
@@ -289,6 +320,7 @@ fun GlobalAudioPlayer(
 fun MiniAudioPlayerBar(
     track: AudioTrack,
     isPlaying: Boolean,
+    isLoading: Boolean = false,
     isLiked: Boolean,
     uploaderProfile: User? = null,
     onTogglePlay: () -> Unit,
@@ -417,12 +449,20 @@ fun MiniAudioPlayerBar(
                             .background(AppColors.primaryBlue),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause" else "Play",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
 
@@ -458,6 +498,7 @@ fun MiniAudioPlayerBar(
 fun ExpandedAudioPlayerDialog(
     track: AudioTrack,
     isPlaying: Boolean,
+    isLoading: Boolean = false,
     positionSeconds: Int,
     durationSeconds: Int,
     isLiked: Boolean,
@@ -828,12 +869,20 @@ fun ExpandedAudioPlayerDialog(
                                     .clip(CircleShape)
                                     .background(AppColors.primaryBlue)
                             ) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(36.dp)
-                                )
+                                if (isLoading) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = if (isPlaying) "Pause" else "Play",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                }
                             }
 
                             // Next

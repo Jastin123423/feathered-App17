@@ -120,6 +120,7 @@ dependencies {
 
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
+    implementation(libs.stream.webrtc.android)
 
     debugImplementation(libs.androidx.ui.tooling)
     testImplementation(libs.junit)

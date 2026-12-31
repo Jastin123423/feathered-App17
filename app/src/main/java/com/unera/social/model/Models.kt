@@ -704,7 +704,16 @@ data class ActiveCallState(
     val mode: String = "voice", // "voice" or "video"
     val phase: String = "outgoing", // "outgoing", "incoming", "connecting", "active", "ended"
     val isInitiator: Boolean = true,
-    val seconds: Int = 0
+    val seconds: Int = 0,
+    val micOn: Boolean = true,
+    val camOn: Boolean = true,
+    val speakerOn: Boolean = false,
+    val isFrontCamera: Boolean = true,
+    val qualityModeId: String = "auto",
+    val connectionBadge: String = "Connecting…",
+    val isRelayConnection: Boolean = false,
+    val isVideoPausedForAudio: Boolean = false,
+    val reconnectingMessage: String? = null
 )
 
 enum class NotificationPostMode {

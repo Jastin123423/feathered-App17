@@ -53,6 +53,7 @@ object IncomingCallCoordinator {
     const val ACTION_SHOW_INCOMING_CALL = "com.unera.social.action.SHOW_INCOMING_CALL"
     const val ACTION_ANSWER_CALL = "com.unera.social.action.ANSWER_CALL"
     const val ACTION_DECLINE_CALL = "com.unera.social.action.DECLINE_CALL"
+    const val ACTION_HANGUP_CALL = "com.unera.social.action.HANGUP_CALL"
 
     const val EXTRA_CALL_ID = "extra_call_id"
     const val EXTRA_CALLER_ID = "extra_caller_id"

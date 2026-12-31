@@ -16,13 +16,20 @@ import kotlinx.coroutines.launch
 class IncomingCallActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != IncomingCallCoordinator.ACTION_DECLINE_CALL) return
+        val action = intent?.action ?: return
+        if (action != IncomingCallCoordinator.ACTION_DECLINE_CALL &&
+            action != IncomingCallCoordinator.ACTION_HANGUP_CALL
+        ) return
 
         val callId = intent.getStringExtra(IncomingCallCoordinator.EXTRA_CALL_ID)?.trim().orEmpty()
         val callerId = intent.getLongExtra(IncomingCallCoordinator.EXTRA_CALLER_ID, 0L)
+        val signalType = if (action == IncomingCallCoordinator.ACTION_HANGUP_CALL) "hangup" else "decline"
 
         IncomingRingtonePlayer.stop()
         IncomingCallNotificationManager.dismiss(context)
+        if (action == IncomingCallCoordinator.ACTION_HANGUP_CALL) {
+            ActiveCallForegroundService.stop(context)
+        }
         if (callId.isNotBlank()) {
             IncomingCallCoordinator.emitCallCancelled(callId)
         }
@@ -40,14 +47,14 @@ class IncomingCallActionReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                MessagesApiService.sendSignalWithRetry(
+                com.unera.social.data.calls.CallsApiService.sendSignal(
                     callId = callId,
                     toUserId = callerId,
-                    type = "decline",
+                    type = signalType,
                     payload = null,
                     userId = uid,
                     token = token,
-                    maxAttempts = 2
+                    maxRetries = 2
                 )
             } finally {
                 pendingResult.finish()

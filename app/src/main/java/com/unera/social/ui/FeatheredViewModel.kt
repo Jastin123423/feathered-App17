@@ -170,6 +170,7 @@ data class FeatheredUiState(
     val isSongsLoading: Boolean = false,
     val currentAudioTrack: AudioTrack? = null,
     val isPlayingAudio: Boolean = false,
+    val isAudioLoading: Boolean = false,
     val audioPositionSeconds: Int = 0,
     val audioDurationSeconds: Int = 0,
     val isPlayerExpanded: Boolean = false,
@@ -3294,13 +3295,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     isUploading = true,
                     progress = 15f,
                     title = "Uploading your post…",
-                    secondaryStatus = if (hasPhotos) {
-                        "Please wait while your photos are being uploaded."
-                    } else if (hasVideos) {
-                        "Uploading and processing video..."
-                    } else {
-                        "Publishing post to your timeline..."
-                    },
+                    secondaryStatus = "",
                     previewUrl = previewUrl,
                     isSuccess = false
                 )
@@ -3311,10 +3306,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
         uploadScope.launch {
             if (hasVideos) {
-                VideoUploadKeepAliveService.startOrUpdate(appContext, "Preparing video upload...", 15)
+                VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading your post…", 15)
             }
             var lastNotifPct = 15
-            var lastNotifStatus = ""
             try {
                 var finalMediaUrl: String? = null
                 var finalMediaType: String? = null
@@ -3332,7 +3326,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         state.copy(
                             postUploadState = state.postUploadState?.copy(
                                 progress = 30f,
-                                secondaryStatus = "Preparing and optimizing photos..."
+                                secondaryStatus = ""
                             )
                         )
                     }
@@ -3401,11 +3395,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                             state.copy(
                                 postUploadState = state.postUploadState?.copy(
                                     progress = pct,
-                                    secondaryStatus = if (allMedia.size > 1) {
-                                        "Uploaded photo $completedFiles of ${allMedia.size}..."
-                                    } else {
-                                        "Please wait while your photos are being uploaded."
-                                    }
+                                    secondaryStatus = ""
                                 )
                             )
                         }
@@ -3422,7 +3412,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         state.copy(
                             postUploadState = state.postUploadState?.copy(
                                 progress = 40f,
-                                secondaryStatus = "Uploading and processing video..."
+                                secondaryStatus = ""
                             )
                         )
                     }
@@ -3437,19 +3427,18 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         val videoResult = MediaUploadHelper.processAndUploadVideo(
                             context = appContext,
                             uri = uri
-                        ) { statusMsg, progressPct ->
+                        ) { _, progressPct ->
                             val mappedPct = 40f + (progressPct * 0.45f) // 40% to 85%
                             val overallInt = mappedPct.toInt().coerceIn(0, 99)
-                            if (kotlin.math.abs(overallInt - lastNotifPct) >= 5 || statusMsg != lastNotifStatus) {
+                            if (kotlin.math.abs(overallInt - lastNotifPct) >= 5) {
                                 lastNotifPct = overallInt
-                                lastNotifStatus = statusMsg
-                                VideoUploadKeepAliveService.startOrUpdate(appContext, statusMsg, overallInt)
+                                VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading your post…", overallInt)
                             }
                             _uiState.update { state ->
                                 state.copy(
                                     postUploadState = state.postUploadState?.copy(
                                         progress = mappedPct,
-                                        secondaryStatus = statusMsg
+                                        secondaryStatus = ""
                                     )
                                 )
                             }
@@ -3532,13 +3521,13 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 // 90%: Publishing post to timeline...
                 // ==========================================
                 if (hasVideos) {
-                    VideoUploadKeepAliveService.startOrUpdate(appContext, "Publishing post to your timeline...", 90)
+                    VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading your post…", 90)
                 }
                 _uiState.update { state ->
                     state.copy(
                         postUploadState = state.postUploadState?.copy(
                             progress = 90f,
-                            secondaryStatus = "Publishing post to your timeline..."
+                            secondaryStatus = ""
                         )
                     )
                 }
@@ -4424,8 +4413,8 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 postUploadState = PostUploadState(
                     isUploading = true,
                     progress = 20f,
-                    title = "Publishing \"$productTitle\"…",
-                    secondaryStatus = "Preparing product details...",
+                    title = "Uploading your post…",
+                    secondaryStatus = "",
                     previewUrl = initialImages.firstOrNull(),
                     isSuccess = false
                 )
@@ -4442,7 +4431,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                             state.copy(
                                 postUploadState = state.postUploadState?.copy(
                                     progress = 30f + ((index + 1).toFloat() / initialImages.size * 25f),
-                                    secondaryStatus = "Uploading product photo ${index + 1} of ${initialImages.size}..."
+                                    secondaryStatus = ""
                                 )
                             )
                         }
@@ -4468,7 +4457,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     state.copy(
                         postUploadState = state.postUploadState?.copy(
                             progress = 65f,
-                            secondaryStatus = "Registering product in Marketplace..."
+                            secondaryStatus = ""
                         )
                     )
                 }
@@ -4498,7 +4487,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     state.copy(
                         postUploadState = state.postUploadState?.copy(
                             progress = 85f,
-                            secondaryStatus = "Displaying product in feed & marketplace..."
+                            secondaryStatus = ""
                         )
                     )
                 }
@@ -4732,8 +4721,8 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 postUploadState = PostUploadState(
                     isUploading = true,
                     progress = 20f,
-                    title = "Publishing \"$eventTitle\"…",
-                    secondaryStatus = "Preparing event details...",
+                    title = "Uploading your post…",
+                    secondaryStatus = "",
                     previewUrl = rawCover,
                     isSuccess = false
                 )
@@ -4749,7 +4738,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         state.copy(
                             postUploadState = state.postUploadState?.copy(
                                 progress = 40f,
-                                secondaryStatus = "Uploading event cover image..."
+                                secondaryStatus = ""
                             )
                         )
                     }
@@ -4784,7 +4773,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     state.copy(
                         postUploadState = state.postUploadState?.copy(
                             progress = 55f,
-                            secondaryStatus = "Registering event with Feathered..."
+                            secondaryStatus = ""
                         )
                     )
                 }
@@ -4823,7 +4812,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     state.copy(
                         postUploadState = state.postUploadState?.copy(
                             progress = 85f,
-                            secondaryStatus = "Displaying event in feed..."
+                            secondaryStatus = ""
                         )
                     )
                 }
@@ -4895,6 +4884,98 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
     private var callSignalCollectorJob: Job? = null
     private var lastIncomingCallId: String? = null
     private val handledIncomingCallIds = LinkedHashSet<String>()
+    private var callTelemetryCollectorJob: Job? = null
+
+    private val webRtcManager: com.unera.social.data.calls.FeatheredWebRtcManager by lazy {
+        com.unera.social.data.calls.FeatheredWebRtcManager(
+            appContext = getApplication<Application>().applicationContext,
+            listener = object : com.unera.social.data.calls.FeatheredWebRtcListener {
+                override fun onCallIdCreated(tempCallId: String, realCallId: String) {
+                    _uiState.update { state ->
+                        val active = state.activeCall
+                        if (active != null && active.callId == tempCallId) {
+                            state.copy(activeCall = active.copy(callId = realCallId))
+                        } else {
+                            state
+                        }
+                    }
+                }
+
+                override fun onCallPhaseChanged(callId: String, phase: String) {
+                    _uiState.update { state ->
+                        val active = state.activeCall ?: return@update state
+                        if (active.callId == callId) {
+                            state.copy(activeCall = active.copy(phase = phase))
+                        } else {
+                            state
+                        }
+                    }
+                    if (phase == "active") {
+                        startCallTimer()
+                    }
+                }
+
+                override fun onCallConnected(callId: String) {
+                    IncomingRingtonePlayer.stop()
+                    IncomingCallNotificationManager.dismiss(getApplication<Application>().applicationContext)
+                    _uiState.update { state ->
+                        val active = state.activeCall ?: return@update state
+                        if (active.callId == callId) {
+                            state.copy(activeCall = active.copy(phase = "active"))
+                        } else {
+                            state
+                        }
+                    }
+                    startCallTimer()
+                }
+
+                override fun onRemoteCallTerminated(callId: String, declinedByPeer: Boolean) {
+                    val active = _uiState.value.activeCall ?: return
+                    if (active.callId != callId) return
+                    markCallHandled(callId)
+                    val logMissed = active.isInitiator && declinedByPeer
+                    endCallInternal(logMissed = logMissed, sendHangup = false)
+                }
+
+                override fun onCallError(callId: String, message: String) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        android.widget.Toast.makeText(
+                            getApplication<Application>().applicationContext,
+                            message,
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        ).also { mgr ->
+            callTelemetryCollectorJob?.cancel()
+            callTelemetryCollectorJob = viewModelScope.launch {
+                mgr.telemetry.collect { telemetry ->
+                    _uiState.update { state ->
+                        val active = state.activeCall ?: return@update state
+                        state.copy(
+                            activeCall = active.copy(
+                                connectionBadge = telemetry.qualityBadgeLabel,
+                                isRelayConnection = telemetry.connectionType == com.unera.social.data.calls.CallConnectionType.RELAY,
+                                isVideoPausedForAudio = telemetry.isVideoPausedForAudio,
+                                reconnectingMessage = telemetry.reconnectingMessage,
+                                qualityModeId = telemetry.qualityMode.id
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val callLocalVideoTrack: StateFlow<org.webrtc.VideoTrack?>
+        get() = webRtcManager.localVideoTrack
+
+    val callRemoteVideoTrack: StateFlow<org.webrtc.VideoTrack?>
+        get() = webRtcManager.remoteVideoTrack
+
+    val callEglBaseContext: org.webrtc.EglBase.Context?
+        get() = try { webRtcManager.eglBaseContext } catch (_: Throwable) { null }
 
     private fun markCallHandled(callId: String) {
         if (callId.isBlank()) return
@@ -4972,37 +5053,43 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 lastIncomingCallId = call.id
                 val existing = _uiState.value.activeCall
                 val peerId = if (call.callerId > 0L) call.callerId else (existing?.peerId ?: 0L)
-                val alreadyActive = existing?.callId == call.id && existing.phase == "active"
+                val peerName = call.callerName.ifBlank { existing?.peerName ?: "User" }
+                val mode = call.callType.ifBlank { existing?.mode ?: "voice" }
+                val isVideo = mode.equals("video", ignoreCase = true)
+                val qualityMode = com.unera.social.data.calls.CallQualityPreferences.getQualityMode(context)
+
+                callEventPollJob?.cancel()
+                callEventPollJob = null
+
                 _uiState.update { state ->
                     state.copy(
                         activeCall = ActiveCallState(
                             callId = call.id,
                             peerId = peerId,
-                            peerName = call.callerName.ifBlank { existing?.peerName ?: "User" },
+                            peerName = peerName,
                             peerAvatar = call.callerAvatar ?: existing?.peerAvatar,
-                            mode = call.callType.ifBlank { existing?.mode ?: "voice" },
-                            phase = "active",
+                            mode = mode,
+                            phase = "connecting",
                             isInitiator = false,
-                            seconds = existing?.seconds ?: 0
+                            seconds = existing?.seconds ?: 0,
+                            micOn = true,
+                            camOn = isVideo,
+                            speakerOn = isVideo,
+                            isFrontCamera = true,
+                            qualityModeId = qualityMode.id,
+                            connectionBadge = "Connecting…"
                         )
                     )
                 }
-                if (!alreadyActive) {
-                    startCallTimer()
-                }
-                startCallPolling(call.id, peerId)
                 val token = UserSessionManager.getAuthToken(context)
-                launchSafe {
-                    MessagesApiService.sendSignalWithRetry(
-                        callId = call.id,
-                        toUserId = peerId,
-                        type = "accept",
-                        payload = null,
-                        userId = uid,
-                        token = token,
-                        maxAttempts = 3
-                    )
-                }
+                webRtcManager.acceptIncomingCall(
+                    callId = call.id,
+                    peerId = peerId,
+                    peerName = peerName,
+                    isVideo = isVideo,
+                    userId = uid,
+                    authToken = token
+                )
             }
             IncomingCallCoordinator.ACTION_SHOW_INCOMING_CALL -> {
                 if (_uiState.value.activeCall == null && call.id !in handledIncomingCallIds) {
@@ -5909,6 +5996,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
         val pendingCallId = "pending_${System.currentTimeMillis()}_${uid}_${peer.id}"
+        val normalizedMode = if (mode.equals("video", ignoreCase = true)) "video" else "voice"
+        val isVideo = normalizedMode == "video"
+        val qualityMode = com.unera.social.data.calls.CallQualityPreferences.getQualityMode(context)
 
         _uiState.update { state ->
             if (state.activeCall != null) return@update state
@@ -5918,68 +6008,29 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     peerId = peer.id,
                     peerName = peer.name,
                     peerAvatar = peer.profileImageUrl,
-                    mode = mode,
+                    mode = normalizedMode,
                     phase = "outgoing",
                     isInitiator = true,
-                    seconds = 0
+                    seconds = 0,
+                    micOn = true,
+                    camOn = isVideo,
+                    speakerOn = isVideo,
+                    isFrontCamera = true,
+                    qualityModeId = qualityMode.id,
+                    connectionBadge = "Calling…"
                 )
             )
         }
 
-        launchSafe {
-            var realCallId = MessagesApiService.createCall(peer.id, mode, uid, token)
-            if (realCallId.isNullOrBlank()) {
-                delay(250)
-                realCallId = MessagesApiService.createCall(peer.id, mode, uid, token)
-            }
-
-            if (realCallId.isNullOrBlank()) {
-                if (_uiState.value.activeCall?.callId == pendingCallId) {
-                    endCallInternal(logMissed = false)
-                }
-                android.widget.Toast.makeText(
-                    context,
-                    "Could not start call. Please try again.",
-                    android.widget.Toast.LENGTH_SHORT
-                ).show()
-                return@launchSafe
-            }
-
-            // If user already hung up while call setup was in flight, cancel on server and exit cleanly.
-            val current = _uiState.value.activeCall
-            if (current == null || current.callId != pendingCallId) {
-                MessagesApiService.sendSignalWithRetry(
-                    callId = realCallId,
-                    toUserId = peer.id,
-                    type = "hangup",
-                    payload = null,
-                    userId = uid,
-                    token = token,
-                    maxAttempts = 2
-                )
-                return@launchSafe
-            }
-
-            _uiState.update { state ->
-                val active = state.activeCall
-                if (active != null && active.callId == pendingCallId) {
-                    state.copy(activeCall = active.copy(callId = realCallId))
-                } else {
-                    state
-                }
-            }
-
-            startCallPolling(realCallId, peer.id)
-            MessagesApiService.sendSignalWithRetry(
-                callId = realCallId,
-                toUserId = peer.id,
-                type = "offer",
-                payload = null,
-                userId = uid,
-                token = token,
-                maxAttempts = 2
-            )
-        }
+        // Single race-free WebRTC caller setup (STUN -> create -> PC+tracks -> offer -> 750ms poll -> 45s timeout)
+        webRtcManager.startOutgoingCall(
+            tempCallId = pendingCallId,
+            peerId = peer.id,
+            peerName = peer.name,
+            isVideo = isVideo,
+            userId = uid,
+            authToken = token
+        )
     }
 
     fun acceptIncomingCall() {
@@ -5987,32 +6038,37 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val uid = _uiState.value.currentUser.id
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
+        val isVideo = call.mode.equals("video", ignoreCase = true)
 
         IncomingRingtonePlayer.stop()
         IncomingCallNotificationManager.dismiss(context)
         markCallHandled(call.callId)
 
-        val wasAlreadyActive = call.phase == "active"
+        // Stop pre-accept ringing check so WebRtcManager owns the single 750ms poll loop
+        callEventPollJob?.cancel()
+        callEventPollJob = null
+
         _uiState.update { state ->
             val cur = state.activeCall ?: return@update state
-            state.copy(activeCall = cur.copy(phase = "active"))
-        }
-        if (!wasAlreadyActive) {
-            startCallTimer()
-        }
-        startCallPolling(call.callId, call.peerId)
-
-        launchSafe {
-            MessagesApiService.sendSignalWithRetry(
-                callId = call.callId,
-                toUserId = call.peerId,
-                type = "accept",
-                payload = null,
-                userId = uid,
-                token = token,
-                maxAttempts = 3
+            state.copy(
+                activeCall = cur.copy(
+                    phase = "connecting",
+                    micOn = true,
+                    camOn = isVideo,
+                    speakerOn = isVideo,
+                    connectionBadge = "Connecting…"
+                )
             )
         }
+
+        webRtcManager.acceptIncomingCall(
+            callId = call.callId,
+            peerId = call.peerId,
+            peerName = call.peerName,
+            isVideo = isVideo,
+            userId = uid,
+            authToken = token
+        )
     }
 
     fun declineIncomingCall() {
@@ -6021,18 +6077,18 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
 
-        endCallInternal(logMissed = false)
+        endCallInternal(logMissed = false, sendHangup = false)
 
         if (!call.callId.startsWith("pending_")) {
             launchSafe {
-                MessagesApiService.sendSignalWithRetry(
+                com.unera.social.data.calls.CallsApiService.sendSignal(
                     callId = call.callId,
                     toUserId = call.peerId,
                     type = "decline",
                     payload = null,
                     userId = uid,
                     token = token,
-                    maxAttempts = 2
+                    maxRetries = 2
                 )
             }
         }
@@ -6040,29 +6096,58 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun hangupCall() {
         val call = _uiState.value.activeCall ?: return
-        val uid = _uiState.value.currentUser.id
-        val context = getApplication<Application>().applicationContext
-        val token = UserSessionManager.getAuthToken(context)
-
         val wasOutgoingMissed = call.isInitiator && call.phase != "active" && !call.callId.startsWith("pending_")
-        endCallInternal(logMissed = wasOutgoingMissed)
+        endCallInternal(logMissed = wasOutgoingMissed, sendHangup = true)
+    }
 
-        if (!call.callId.startsWith("pending_")) {
-            launchSafe {
-                MessagesApiService.sendSignalWithRetry(
-                    callId = call.callId,
-                    toUserId = call.peerId,
-                    type = "hangup",
-                    payload = null,
-                    userId = uid,
-                    token = token,
-                    maxAttempts = 2
-                )
+    fun toggleCallMic() {
+        val cur = _uiState.value.activeCall ?: return
+        val next = !cur.micOn
+        webRtcManager.setMicEnabled(next)
+        _uiState.update { s ->
+            val active = s.activeCall ?: return@update s
+            s.copy(activeCall = active.copy(micOn = next))
+        }
+    }
+
+    fun toggleCallCam() {
+        val cur = _uiState.value.activeCall ?: return
+        val next = !cur.camOn
+        webRtcManager.setCamEnabled(next)
+        _uiState.update { s ->
+            val active = s.activeCall ?: return@update s
+            s.copy(activeCall = active.copy(camOn = next))
+        }
+    }
+
+    fun toggleCallSpeaker() {
+        val cur = _uiState.value.activeCall ?: return
+        val next = !cur.speakerOn
+        webRtcManager.setSpeakerEnabled(next)
+        _uiState.update { s ->
+            val active = s.activeCall ?: return@update s
+            s.copy(activeCall = active.copy(speakerOn = next))
+        }
+    }
+
+    fun flipCallCamera() {
+        webRtcManager.flipCamera { isFront ->
+            _uiState.update { s ->
+                val active = s.activeCall ?: return@update s
+                s.copy(activeCall = active.copy(isFrontCamera = isFront))
             }
         }
     }
 
-    private fun endCallInternal(logMissed: Boolean = false) {
+    fun setCallQualityMode(mode: com.unera.social.data.calls.CallQualityMode) {
+        webRtcManager.setQualityMode(mode)
+        _uiState.update { s ->
+            val active = s.activeCall ?: return@update s
+            s.copy(activeCall = active.copy(qualityModeId = mode.id))
+        }
+    }
+
+    private fun endCallInternal(logMissed: Boolean = false, sendHangup: Boolean = false) {
         val call = _uiState.value.activeCall
         callEventPollJob?.cancel()
         callEventPollJob = null
@@ -6075,6 +6160,8 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         if (call != null) {
             markCallHandled(call.callId)
         }
+
+        webRtcManager.endCall(sendHangup = sendHangup)
 
         if (call != null && logMissed && call.isInitiator) {
             val conv = _uiState.value.conversations.find { it.participant.id == call.peerId }
@@ -6510,7 +6597,8 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         if (!notification.isRead) {
             markNotificationRead(notification.id, true)
         }
-        setShowNotificationsOverlay(false)
+        // Keep active navigation loader visible when dismissing the notifications overlay
+        setShowNotificationsOverlay(false, cancelNavigation = false)
 
         val entityType = notification.entityType.lowercase(java.util.Locale.ROOT)
         val rawType = notification.rawType.lowercase(java.util.Locale.ROOT)
@@ -6556,27 +6644,27 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             // 1. Group / Group Invite / Group Post
             entityType == "group" || entityType == "group_invite" || rawType == "group_invite" || rawType == "group_request" -> {
                 val targetGroupId = notification.groupId ?: entityId
-                if (targetGroupId != null && targetGroupId > 0L) {
-                    setActiveGroupId(targetGroupId)
-                    setScreen(Screen.GROUPS)
-                } else {
+                navigationController.launchInteractiveTransition(DestinationType.GROUPS) {
+                    if (targetGroupId != null && targetGroupId > 0L) {
+                        setActiveGroupId(targetGroupId)
+                    }
                     setScreen(Screen.GROUPS)
                 }
             }
             entityType == "group_post" -> {
                 val targetGroupId = notification.groupId
-                if (targetGroupId != null && targetGroupId > 0L) {
-                    setActiveGroupId(targetGroupId)
-                    setScreen(Screen.GROUPS)
-                } else {
-                    setScreen(Screen.GROUPS)
-                }
                 if (entityId != null && entityId > 0L && (isCommentAction || isReactionOrShareAction)) {
                     val foundPost = _uiState.value.posts.find { it.id == entityId }
                         ?: _uiState.value.userProfilePosts.values.flatten().find { it.id == entityId }
                         ?: SmartNavigationCache.getPost(entityId)?.data
                     if (foundPost != null) {
-                        openPostWithTarget(foundPost)
+                        navigationController.launchInteractiveTransition(DestinationType.POST) {
+                            if (targetGroupId != null && targetGroupId > 0L) {
+                                setActiveGroupId(targetGroupId)
+                            }
+                            setScreen(Screen.GROUPS)
+                            openPostWithTarget(foundPost)
+                        }
                     } else {
                         val curUid = _uiState.value.currentUser.id
                         val token = UserSessionManager.getAuthToken(getApplication<Application>().applicationContext)
@@ -6589,28 +6677,45 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                                 fetched?.let { enrichPostsWithAuthors(listOf(it), _uiState.value.users).firstOrNull() ?: it }
                             },
                             onCommit = { enriched ->
+                                if (targetGroupId != null && targetGroupId > 0L) {
+                                    setActiveGroupId(targetGroupId)
+                                }
+                                setScreen(Screen.GROUPS)
                                 SmartNavigationCache.cachePost(enriched)
                                 openPostWithTarget(enriched)
                             }
                         )
                     }
+                } else {
+                    navigationController.launchInteractiveTransition(DestinationType.GROUPS) {
+                        if (targetGroupId != null && targetGroupId > 0L) {
+                            setActiveGroupId(targetGroupId)
+                        }
+                        setScreen(Screen.GROUPS)
+                    }
                 }
             }
             // 2. Event
             entityType == "event" || rawType == "going" || rawType == "interested" -> {
-                setScreen(Screen.EVENTS)
+                navigationController.launchInteractiveTransition(DestinationType.EVENTS) {
+                    setScreen(Screen.EVENTS)
+                }
             }
             // 3. Product / Marketplace
             entityType == "product" || rawType == "product" -> {
                 if (entityId != null && entityId > 0L) {
                     openProductById(entityId)
                 } else {
-                    setScreen(Screen.MARKETPLACE)
+                    navigationController.launchInteractiveTransition(DestinationType.MARKETPLACE_LIST) {
+                        setScreen(Screen.MARKETPLACE)
+                    }
                 }
             }
             // 4. Song / Music
             entityType == "song" || rawType == "song" || notification.type == NotificationType.MUSIC -> {
-                setScreen(Screen.MUSIC)
+                navigationController.launchInteractiveTransition(DestinationType.MUSIC) {
+                    setScreen(Screen.MUSIC)
+                }
             }
             // 5. Reel / Video
             entityType == "reel" || entityType == "video" -> {
@@ -6621,7 +6726,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         ?: SmartNavigationCache.getPost(entityId)?.data
                     if (foundVideo != null) {
                         if (isCommentAction) {
-                            openPostWithTarget(foundVideo)
+                            navigationController.launchInteractiveTransition(DestinationType.COMMENTS) {
+                                openPostWithTarget(foundVideo)
+                            }
                         } else {
                             openVideoReel(foundVideo)
                         }
@@ -6650,13 +6757,17 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
                 } else {
-                    setScreen(Screen.REELS)
+                    navigationController.launchInteractiveTransition(DestinationType.REELS) {
+                        setScreen(Screen.REELS)
+                    }
                 }
             }
             // 6. Direct Message
             rawType == "message" || notification.type == NotificationType.MESSAGE -> {
                 if (notification.user.id > 0L) {
-                    startConversationWithUser(notification.user)
+                    navigationController.launchInteractiveTransition(DestinationType.MESSAGES) {
+                        startConversationWithUser(notification.user)
+                    }
                 }
             }
             // 7. Post / Comments / Reactions / Shares
@@ -6668,7 +6779,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         ?: _uiState.value.userProfilePosts.values.flatten().find { it.id == entityId }
                         ?: SmartNavigationCache.getPost(entityId)?.data
                     if (targetPost != null) {
-                        openPostWithTarget(targetPost)
+                        navigationController.launchInteractiveTransition(
+                            if (isCommentAction) DestinationType.COMMENTS else DestinationType.POST
+                        ) {
+                            openPostWithTarget(targetPost)
+                        }
                     } else {
                         val curUid = _uiState.value.currentUser.id
                         val token = UserSessionManager.getAuthToken(getApplication<Application>().applicationContext)
@@ -6696,7 +6811,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 } else if (notification.user.id > 0L && (entityType == "profile" || rawType == "follow")) {
                     openUserProfileById(notification.user.id)
                 } else {
-                    setScreen(Screen.FEED)
+                    navigationController.launchInteractiveTransition(DestinationType.FEED) {
+                        setScreen(Screen.FEED)
+                    }
                 }
             }
             // 8. Profile / Follow / Default
@@ -6704,7 +6821,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 openUserProfileById(notification.user.id)
             }
             else -> {
-                setScreen(Screen.FEED)
+                navigationController.launchInteractiveTransition(DestinationType.FEED) {
+                    setScreen(Screen.FEED)
+                }
             }
         }
     }
@@ -8000,9 +8119,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setShowNotificationsOverlay(show: Boolean) {
+    fun setShowNotificationsOverlay(show: Boolean, cancelNavigation: Boolean = true) {
         if (!show) {
-            navigationController.cancelActive()
+            if (cancelNavigation) {
+                navigationController.cancelActive()
+            }
             _uiState.update { it.copy(showNotificationsOverlay = false) }
             return
         }
@@ -9048,13 +9169,33 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         // Songs only — normalize type to "music" and do NOT fabricate play counts before playback starts
         val normalizedTrack = track.copy(type = "music")
         playbackJob?.cancel()
+        val current = _uiState.value.currentAudioTrack
+        val isSameTrack = current != null && current.id == normalizedTrack.id && current.url == normalizedTrack.url
+        val hasValidUrl = normalizedTrack.url.isNotBlank() && normalizedTrack.url != "null"
+
+        // Immediately show loading feedback on the clicked music card and signature bottom ring
         _uiState.update { state ->
             state.copy(
-                currentAudioTrack = normalizedTrack,
-                isPlayingAudio = true,
-                audioPositionSeconds = 0,
-                audioDurationSeconds = if (normalizedTrack.duration > 0) normalizedTrack.duration else 0
+                isAudioLoading = hasValidUrl && !isSameTrack
             )
+        }
+
+        navigationController.launchInteractiveTransition(DestinationType.MUSIC) {
+            _uiState.update { state ->
+                state.copy(
+                    currentAudioTrack = normalizedTrack,
+                    isPlayingAudio = true,
+                    isAudioLoading = if (isSameTrack) false else hasValidUrl,
+                    audioPositionSeconds = if (isSameTrack) state.audioPositionSeconds else 0,
+                    audioDurationSeconds = if (normalizedTrack.duration > 0) normalizedTrack.duration else state.audioDurationSeconds
+                )
+            }
+        }
+    }
+
+    fun setAudioLoading(loading: Boolean) {
+        _uiState.update { state ->
+            if (state.isAudioLoading == loading) state else state.copy(isAudioLoading = loading)
         }
     }
 
@@ -9136,7 +9277,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val currentlyPlaying = _uiState.value.isPlayingAudio
         if (currentlyPlaying) {
             playbackJob?.cancel()
-            _uiState.update { it.copy(isPlayingAudio = false) }
+            _uiState.update { it.copy(isPlayingAudio = false, isAudioLoading = false) }
         } else {
             if (_uiState.value.currentAudioTrack != null) {
                 _uiState.update { it.copy(isPlayingAudio = true) }
@@ -9218,7 +9359,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun stopAudio() {
         playbackJob?.cancel()
-        _uiState.update { it.copy(isPlayingAudio = false, audioPositionSeconds = 0) }
+        _uiState.update { it.copy(isPlayingAudio = false, isAudioLoading = false, audioPositionSeconds = 0) }
     }
 
     fun closeAudioPlayer() {
@@ -9227,6 +9368,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             it.copy(
                 currentAudioTrack = null,
                 isPlayingAudio = false,
+                isAudioLoading = false,
                 audioPositionSeconds = 0,
                 isPlayerExpanded = false
             )
@@ -9549,9 +9691,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val appContext = context.applicationContext
         uploadScope.launch {
-            VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading song audio...", 15)
+            VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading your post…", 15)
             try {
-                _uiState.update { it.copy(songUploadProgress = 15, songUploadStatus = "Uploading audio...") }
+                _uiState.update { it.copy(songUploadProgress = 15, songUploadStatus = "Uploading your post…") }
                 val audioUrl = MediaUploadHelper.uploadAudioFile(appContext, audioUri)
                 if (audioUrl.isNullOrBlank()) {
                     _uiState.update { it.copy(songUploadProgress = null, songUploadStatus = null) }
@@ -9559,11 +9701,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     return@launch
                 }
 
-                _uiState.update { it.copy(songUploadProgress = 50, songUploadStatus = "Compressing artwork...") }
+                _uiState.update { it.copy(songUploadProgress = 50, songUploadStatus = "Uploading your post…") }
                 val coverUrl = SongsApiService.uploadCompressedCover(context, coverUri)
                     ?: SongsApiService.DEFAULT_MUSIC_COVER
 
-                _uiState.update { it.copy(songUploadProgress = 80, songUploadStatus = "Publishing track...") }
+                _uiState.update { it.copy(songUploadProgress = 80, songUploadStatus = "Uploading your post…") }
                 val token = UserSessionManager.getAuthToken(context)
                 val created = SongsApiService.createSong(
                     uploaderId = _uiState.value.currentUser.id,
@@ -9623,9 +9765,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val appContext = context.applicationContext
         uploadScope.launch {
-            VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading album...", 10)
+            VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading your post…", 10)
             try {
-                _uiState.update { it.copy(songUploadProgress = 10, songUploadStatus = "Compressing album cover...") }
+                _uiState.update { it.copy(songUploadProgress = 10, songUploadStatus = "Uploading your post…") }
                 val albumCoverUrl = SongsApiService.uploadCompressedCover(appContext, sharedCoverUri)
                     ?: SongsApiService.DEFAULT_MUSIC_COVER
 
@@ -9637,7 +9779,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     _uiState.update {
                         it.copy(
                             songUploadProgress = stepProgress,
-                            songUploadStatus = "Uploading track ${index + 1}/${tracks.size}: ${track.title}..."
+                            songUploadStatus = "Uploading your post…"
                         )
                     }
 
@@ -10025,18 +10167,14 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val groupName = targetGroup?.name?.let { "\"$it\"" } ?: "group"
         val previewUrl = imageUrls.firstOrNull()
 
-        // 1. Initial State: 15% - "Posting to <groupName>…"
+        // 1. Initial State: 15% - "Uploading your post…"
         _uiState.update { state ->
             state.copy(
                 postUploadState = PostUploadState(
                     isUploading = true,
                     progress = 15f,
-                    title = "Posting to $groupName…",
-                    secondaryStatus = if (imageUrls.isNotEmpty()) {
-                        if (imageUrls.size > 1) "Optimizing ${imageUrls.size} photos..." else "Preparing media attachment..."
-                    } else {
-                        "Publishing post to group..."
-                    },
+                    title = "Uploading your post…",
+                    secondaryStatus = "",
                     previewUrl = previewUrl,
                     isSuccess = false
                 )
@@ -10094,11 +10232,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                             state.copy(
                                 postUploadState = state.postUploadState?.copy(
                                     progress = pct,
-                                    secondaryStatus = if (imageUrls.size > 1) {
-                                        "Uploaded photo $completedFiles of ${imageUrls.size}..."
-                                    } else {
-                                        "Photo uploaded. Publishing post..."
-                                    }
+                                    secondaryStatus = ""
                                 )
                             )
                         }
@@ -10109,7 +10243,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     state.copy(
                         postUploadState = state.postUploadState?.copy(
                             progress = 90f,
-                            secondaryStatus = "Publishing post to group..."
+                            secondaryStatus = ""
                         )
                     )
                 }
@@ -11466,5 +11600,13 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 hashtagDiscussions = localDiscussions
             )
         }
+    }
+
+    override fun onCleared() {
+        if (_uiState.value.activeCall != null) {
+            webRtcManager.endCall(sendHangup = true)
+        }
+        callTelemetryCollectorJob?.cancel()
+        super.onCleared()
     }
 }

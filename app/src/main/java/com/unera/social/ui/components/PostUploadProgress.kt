@@ -36,8 +36,8 @@ import kotlin.math.roundToInt
 data class PostUploadState(
     val isUploading: Boolean = false,
     val progress: Float = 0f, // 0 - 100
-    val title: String = "Posting to Feathered",
-    val secondaryStatus: String = "Uploading media...",
+    val title: String = "Uploading your post…",
+    val secondaryStatus: String = "",
     val previewUrl: String? = null,
     val isSuccess: Boolean = false,
     val error: String? = null
@@ -218,17 +218,19 @@ fun PostUploadProgressBanner(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(2.dp))
+                if (uploadState.secondaryStatus.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
 
-                Text(
-                    text = uploadState.secondaryStatus,
-                    color = TextMuted,
-                    fontSize = 13.sp,
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                    Text(
+                        text = uploadState.secondaryStatus,
+                        color = TextMuted,
+                        fontSize = 13.sp,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -386,15 +388,17 @@ fun PostUploadBottomPill(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    Text(
-                        text = uploadState.secondaryStatus,
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (uploadState.secondaryStatus.isNotBlank()) {
+                        Text(
+                            text = uploadState.secondaryStatus,
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 if (uploadState.isSuccess && onDismiss != null) {

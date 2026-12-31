@@ -99,7 +99,9 @@ private fun Post.isImageOrVideoPost(): Boolean {
 @Composable
 fun SongCardPlayButton(
     modifier: Modifier = Modifier,
-    contentDescription: String = "Play"
+    contentDescription: String = "Play",
+    isLoading: Boolean = false,
+    isPlaying: Boolean = false
 ) {
     Box(
         modifier = modifier
@@ -108,12 +110,20 @@ fun SongCardPlayButton(
             .background(Color(0xFF1877F2).copy(alpha = 0.92f)),
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = Icons.Default.PlayArrow,
-            contentDescription = contentDescription,
-            tint = Color.White,
-            modifier = Modifier.size(34.dp)
-        )
+        if (isLoading) {
+            CircularProgressIndicator(
+                color = Color.White,
+                strokeWidth = 2.5.dp,
+                modifier = Modifier.size(26.dp)
+            )
+        } else {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = contentDescription,
+                tint = Color.White,
+                modifier = Modifier.size(34.dp)
+            )
+        }
     }
 }
 
@@ -364,6 +374,7 @@ fun FeedScreen(
     isGuest: Boolean = false,
     onRequestAuth: () -> Unit = {},
     onOpenCreatePost: () -> Unit,
+    onLiveClick: () -> Unit = {},
     onPhotoClick: () -> Unit = onOpenCreatePost,
     onVideoClick: () -> Unit = onOpenCreatePost,
     onCreateEventClick: () -> Unit = onOpenCreatePost,
@@ -779,11 +790,7 @@ fun FeedScreen(
                         if (isGuest) onRequestAuth() else onOpenCreatePost()
                     },
                     onLiveClick = {
-                        android.widget.Toast.makeText(
-                            feedContext,
-                            "Live video is coming soon!",
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
+                        if (isGuest) onRequestAuth() else onLiveClick()
                     },
                     onPhotoClick = {
                         if (isGuest) onRequestAuth() else onPhotoClick()
@@ -2572,14 +2579,20 @@ fun WebPostCard(
                     sharedCleanContent
                 }
 
-                if (hasSharedBackground && resolvedSharedBody.isNotBlank()) {
+                val isSharedProduct = sharedPost.product != null || sharedPost.postType == "marketplace" || sharedPost.postType == "product"
+                val isSharedEvent = sharedPost.event != null || sharedPost.postType == "event"
+                val isSharedSong = sharedPost.song != null || sharedPost.postType == "music" || sharedPost.postType == "song"
+                val isSharedStory = sharedPost.story != null || sharedPost.postType == "story" || sharedPost.postType == "story_share"
+                val hasSharedSpecialCard = isSharedProduct || isSharedEvent || isSharedSong || isSharedStory
+
+                if (hasSharedBackground && resolvedSharedBody.isNotBlank() && !isSharedStory) {
                     TextPostBackgroundView(
                         backgroundStyle = sharedPost.backgroundStyle,
                         content = resolvedSharedBody,
                         isVisible = isVisible,
                         modifier = Modifier.fillMaxWidth()
                     )
-                } else if (resolvedSharedBody.isNotBlank()) {
+                } else if (resolvedSharedBody.isNotBlank() && !isSharedStory) {
                     ExpandablePostDescription(
                         text = resolvedSharedBody,
                         testTagPrefix = "shared_post_${sharedPost.id}"
@@ -2587,7 +2600,7 @@ fun WebPostCard(
                 }
 
                 // Special Post types within shared post
-                if (sharedPost.product != null || sharedPost.postType == "marketplace" || sharedPost.postType == "product") {
+                if (isSharedProduct) {
                     val prod = sharedPost.product ?: Product(
                         id = sharedPost.id,
                         title = sharedPost.content.ifBlank { "Marketplace Item" },
@@ -2603,7 +2616,7 @@ fun WebPostCard(
                         mediaTier = mediaTier,
                         onViewProduct = { onOpenProduct(prod) }
                     )
-                } else if (sharedPost.event != null || sharedPost.postType == "event") {
+                } else if (isSharedEvent) {
                     val ev = sharedPost.event ?: Event(
                         id = sharedPost.id,
                         title = sharedPost.content.ifBlank { "Event" },
@@ -2621,7 +2634,7 @@ fun WebPostCard(
                         mediaTier = mediaTier,
                         onEventClick = { onOpenEvent(ev) }
                     )
-                } else if (sharedPost.song != null || sharedPost.postType == "music" || sharedPost.postType == "song") {
+                } else if (isSharedSong) {
                     val s = sharedPost.song ?: Song(
                         id = sharedPost.id.toString(),
                         title = sharedPost.content.ifBlank { "Track" },
@@ -2634,7 +2647,7 @@ fun WebPostCard(
                         mediaTier = mediaTier,
                         onPlay = { onPlayMusic(s) }
                     )
-                } else if (sharedPost.story != null || sharedPost.postType == "story") {
+                } else if (isSharedStory) {
                     val storyItem = sharedPost.story ?: Story(
                         id = sharedPost.id,
                         author = sharedPost.author,
@@ -2652,63 +2665,61 @@ fun WebPostCard(
                     )
                 }
 
-                // Video or Image Grid for shared post:
-                if (isSharedVideo) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FeedVideoPostThumbnail(
-                        post = sharedPost,
-                        mediaTier = mediaTier,
-                        onClick = {
-                            onOpenVideo?.invoke(sharedPost)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else if (sharedMediaList.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    val sharedMediaItems = remember(sharedMediaList, post.sharedPost.mediaMeta) {
-                        sharedMediaList.mapIndexed { idx, url ->
-                            val meta = post.sharedPost.mediaMeta.getOrNull(idx)
-                            com.unera.social.ui.components.MediaItem(
-                                url = url,
-                                alt = "Photo ${idx + 1}",
-                                thumb = meta?.thumb ?: meta?.thumbnailUrl,
-                                feed = meta?.feed ?: meta?.resolution720,
-                                full = meta?.full ?: meta?.resolution1080 ?: meta?.original,
-                                width = meta?.width,
-                                height = meta?.height
+                // Video or Image Grid for shared post (never duplicate media underneath a story/product/event/music card):
+                if (!hasSharedSpecialCard) {
+                    if (isSharedVideo) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        FeedVideoPostThumbnail(
+                            post = sharedPost,
+                            mediaTier = mediaTier,
+                            onClick = {
+                                onOpenVideo?.invoke(sharedPost)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else if (sharedMediaList.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val sharedMediaItems = remember(sharedMediaList, post.sharedPost.mediaMeta) {
+                            sharedMediaList.mapIndexed { idx, url ->
+                                val meta = post.sharedPost.mediaMeta.getOrNull(idx)
+                                com.unera.social.ui.components.MediaItem(
+                                    url = url,
+                                    alt = "Photo ${idx + 1}",
+                                    thumb = meta?.thumb ?: meta?.thumbnailUrl,
+                                    feed = meta?.feed ?: meta?.resolution720,
+                                    full = meta?.full ?: meta?.resolution1080 ?: meta?.original,
+                                    width = meta?.width,
+                                    height = meta?.height
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clipToBounds()
+                        ) {
+                            com.unera.social.ui.components.MediaGrid(
+                                media = sharedMediaItems,
+                                mediaTier = mediaTier,
+                                onImageClick = { idx ->
+                                    val sharedAuthorId = if (sharedPost.author.id > 0L) sharedPost.author.id else sharedPost.userId
+                                    com.unera.social.data.PostViewTracker.trackImageOpen(
+                                        postId = sharedPost.id,
+                                        authorId = sharedAuthorId,
+                                        viewerId = currentUser.id
+                                    )
+                                    onOpenGallery(sharedMediaList, idx)
+                                }
                             )
                         }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clipToBounds()
-                    ) {
-                        com.unera.social.ui.components.MediaGrid(
-                            media = sharedMediaItems,
+                    } else if (!hasSharedMedia && !hasSharedBackground) {
+                        com.unera.social.ui.components.PostLinkPreviewSection(
+                            persistedPreview = sharedPost.linkPreview,
+                            postContent = resolvedSharedBody,
                             mediaTier = mediaTier,
-                            onImageClick = { idx ->
-                                val sharedAuthorId = if (sharedPost.author.id > 0L) sharedPost.author.id else sharedPost.userId
-                                com.unera.social.data.PostViewTracker.trackImageOpen(
-                                    postId = sharedPost.id,
-                                    authorId = sharedAuthorId,
-                                    viewerId = currentUser.id
-                                )
-                                onOpenGallery(sharedMediaList, idx)
-                            }
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                         )
                     }
-                } else if (!hasSharedMedia && !hasSharedBackground &&
-                    sharedPost.product == null && sharedPost.event == null &&
-                    sharedPost.song == null && sharedPost.story == null &&
-                    sharedPost.postType != "story"
-                ) {
-                    com.unera.social.ui.components.PostLinkPreviewSection(
-                        persistedPreview = sharedPost.linkPreview,
-                        postContent = resolvedSharedBody,
-                        mediaTier = mediaTier,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
                 }
             } else {
                 // Regular non-shared post handling
@@ -2724,6 +2735,7 @@ fun WebPostCard(
                 val isDuplicateText = (post.event != null && (cleanContent.equals(post.event.title, ignoreCase = true) || cleanContent.equals(post.event.description, ignoreCase = true))) ||
                         (post.song != null && cleanContent.contains(post.song.title, ignoreCase = true))
 
+                val isStoryPost = post.story != null || post.postType == "story" || post.postType == "story_share"
                 val hasMedia = mediaList.isNotEmpty() || !post.mediaUrl.isNullOrBlank() || post.videoUrl != null || post.product != null
                 val hasBackground = !hasMedia &&
                         !post.backgroundStyle.isNullOrBlank() &&
@@ -2732,12 +2744,12 @@ fun WebPostCard(
                         !post.backgroundStyle.startsWith("style:none") &&
                         !post.backgroundStyle.startsWith("none|")
 
-                if (!isDuplicateText && postBodyText.isNotBlank() && !hasBackground) {
+                if (!isDuplicateText && postBodyText.isNotBlank() && !hasBackground && !isStoryPost) {
                     ExpandablePostDescription(
                         text = postBodyText,
                         testTagPrefix = "post_${post.id}"
                     )
-                } else if (hasBackground && postBodyText.isNotBlank()) {
+                } else if (hasBackground && postBodyText.isNotBlank() && !isStoryPost) {
                     TextPostBackgroundView(
                         backgroundStyle = post.backgroundStyle,
                         content = postBodyText,
@@ -2825,7 +2837,7 @@ fun WebPostCard(
                 }
 
                 // Special Post: Story Post
-                if (post.story != null || post.postType == "story") {
+                if (isStoryPost) {
                     val storyItem = post.story ?: Story(
                         id = post.id,
                         author = post.author,
@@ -2852,7 +2864,7 @@ fun WebPostCard(
                         (post.mediaMeta.firstOrNull()?.type == "video" && PostsApiService.isValidVideoUrl(post.mediaMeta.firstOrNull()?.resolution720 ?: post.mediaMeta.firstOrNull()?.original)) ||
                         (post.getDefaultPlayableVideoUrl().isNotBlank() && PostsApiService.isValidVideoUrl(post.getDefaultPlayableVideoUrl()))
 
-                if (post.product == null && post.event == null && post.song == null && (post.story == null && post.postType != "story") && !hasBackground) {
+                if (post.product == null && post.event == null && post.song == null && !isStoryPost && !hasBackground) {
                     if (isPostVideo) {
                         Spacer(modifier = Modifier.height(6.dp))
                         FeedVideoPostThumbnail(
@@ -4071,6 +4083,32 @@ fun MusicPostCard(
     mediaTier: com.unera.social.data.FeedMediaTier = com.unera.social.data.FeedMediaTier.FEED,
     onPlay: () -> Unit
 ) {
+    val playbackState = LocalMusicPlaybackState.current
+    val isThisTrack = playbackState.trackId == song.id
+    var localPendingPlay by remember(song.id) { mutableStateOf(false) }
+
+    LaunchedEffect(localPendingPlay, isThisTrack, playbackState.isLoading, playbackState.isPlaying) {
+        if (localPendingPlay) {
+            if (isThisTrack && (playbackState.isLoading || playbackState.isPlaying)) {
+                localPendingPlay = false
+            } else {
+                kotlinx.coroutines.delay(3500)
+                localPendingPlay = false
+            }
+        }
+    }
+
+    val isThisLoading = (isThisTrack && playbackState.isLoading) || localPendingPlay
+    val isThisPlaying = isThisTrack && playbackState.isPlaying && !playbackState.isLoading
+    val triggerPlay: () -> Unit = {
+        if (!isThisLoading) {
+            if (!isThisPlaying) {
+                localPendingPlay = true
+            }
+            onPlay()
+        }
+    }
+
     Card(
         shape = RoundedCornerShape(0.dp),
         colors = CardDefaults.cardColors(containerColor = AppColors.bgCardElevated),
@@ -4101,14 +4139,24 @@ fun MusicPostCard(
                         .size(76.dp)
                         .clip(CircleShape)
                         .scrollSafeClickable(
-                            onClickLabel = "Play song",
+                            onClickLabel = when {
+                                isThisLoading -> "Loading song"
+                                isThisPlaying -> "Pause song"
+                                else -> "Play song"
+                            },
                             showIndication = false,
-                            onClick = onPlay
+                            onClick = triggerPlay
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     SongCardPlayButton(
-                        contentDescription = "Play"
+                        contentDescription = when {
+                            isThisLoading -> "Loading"
+                            isThisPlaying -> "Pause"
+                            else -> "Play"
+                        },
+                        isLoading = isThisLoading,
+                        isPlaying = isThisPlaying
                     )
                 }
             }
@@ -4144,14 +4192,34 @@ fun MusicPostCard(
                 Spacer(modifier = Modifier.width(12.dp))
 
                 Button(
-                    onClick = onPlay,
+                    onClick = triggerPlay,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1877F2)),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("music_post_play_button_${song.id}")
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Play", fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    if (isThisLoading) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Loading…", fontFamily = InterFontFamily, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(
+                            imageVector = if (isThisPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isThisPlaying) "Playing" else "Play",
+                            fontFamily = InterFontFamily,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -4186,7 +4254,13 @@ fun FeedStoryCard(
                     .fillMaxWidth()
                     .height(280.dp)
             ) {
-                val isTextStory = story.type == "text" || (story.mediaUrl.isBlank() && (story.textContent.isNotBlank() || post.content.isNotBlank()))
+                val safeStoryImage = listOf(
+                    story.mediaUrl,
+                    story.thumbnailUrl.orEmpty(),
+                    post.mediaUrl.orEmpty(),
+                    post.mediaUrls.firstOrNull().orEmpty()
+                ).firstOrNull { com.unera.social.data.FeatheredMediaCache.isSafeImageUrl(it) }.orEmpty()
+                val isTextStory = story.type == "text" || (safeStoryImage.isBlank() && story.mediaUrl.isBlank() && (story.textContent.isNotBlank() || post.content.isNotBlank()))
                 if (isTextStory) {
                     TextPostBackgroundView(
                         backgroundStyle = story.backgroundStyle,
@@ -4198,9 +4272,6 @@ fun FeedStoryCard(
                         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 20.dp)
                     )
                 } else {
-                    val safeStoryImage = story.mediaUrl.ifBlank { post.mediaUrl.orEmpty() }
-                        .takeIf { com.unera.social.data.FeatheredMediaCache.isSafeImageUrl(it) }
-                        .orEmpty()
                     com.unera.social.ui.components.SeamlessImage(
                         url = safeStoryImage,
                         contentDescription = "Story Media",
