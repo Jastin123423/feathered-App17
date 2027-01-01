@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.unera.social.data.live.LiveComment
 import com.unera.social.data.live.LiveGiftCatalog
+import com.unera.social.data.live.LiveModAction
 import com.unera.social.data.live.LiveRole
 import com.unera.social.data.live.LiveViewerMember
 import com.unera.social.ui.components.VerifiedBadge
@@ -91,6 +92,7 @@ fun LiveChatBottomSheet(
     commentDraft: String,
     isSending: Boolean,
     canModerate: Boolean,
+    currentUserId: Long,
     onCommentDraftChange: (String) -> Unit,
     onSendComment: () -> Unit,
     onDeleteComment: (String) -> Unit,
@@ -196,7 +198,8 @@ fun LiveChatBottomSheet(
                         items(comments, key = { it.id }) { comment ->
                             LiveChatRow(
                                 comment = comment,
-                                canModerate = canModerate,
+                                canDelete = canModerate || (currentUserId > 0L && comment.userId == currentUserId),
+                                canBlock = canModerate && comment.userId != currentUserId && comment.role != LiveRole.BROADCASTER,
                                 onDelete = { onDeleteComment(comment.id) },
                                 onBlock = { onBlockUser(comment.userId) }
                             )
@@ -321,14 +324,16 @@ fun LiveChatBottomSheet(
 @Composable
 private fun LiveChatRow(
     comment: LiveComment,
-    canModerate: Boolean,
+    canDelete: Boolean,
+    canBlock: Boolean,
     onDelete: () -> Unit,
     onBlock: () -> Unit
 ) {
-    val highlightBg = when (comment.role) {
-        LiveRole.BROADCASTER -> Color(0x26FFD166)
-        LiveRole.MODERATOR -> Color(0x2264DFDF)
-        LiveRole.VIEWER -> Color.Transparent
+    val highlightBg = when {
+        comment.isFollowNotice -> Color(0x221877F2)
+        comment.role == LiveRole.BROADCASTER -> Color(0x26FFD166)
+        comment.role == LiveRole.MODERATOR -> Color(0x2264DFDF)
+        else -> Color.Transparent
     }
     Row(
         modifier = Modifier
@@ -402,13 +407,13 @@ private fun LiveChatRow(
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = comment.text,
-                color = Color.White,
+                color = if (comment.isFollowNotice) Color(0xFF90CAF9) else Color.White,
                 fontFamily = InterFontFamily,
                 fontSize = 14.sp,
                 lineHeight = 19.sp
             )
         }
-        if (canModerate && comment.role != LiveRole.BROADCASTER) {
+        if (canDelete) {
             IconButton(onClick = onDelete) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
@@ -417,6 +422,8 @@ private fun LiveChatRow(
                     modifier = Modifier.size(18.dp)
                 )
             }
+        }
+        if (canBlock) {
             IconButton(onClick = onBlock) {
                 Icon(
                     imageVector = Icons.Rounded.Block,
@@ -574,8 +581,8 @@ fun LiveGiftBottomSheet(
 fun LiveModerationBottomSheet(
     viewers: List<LiveViewerMember>,
     viewerCount: Int,
-    onRemoveViewer: (Long) -> Unit,
-    onBlockViewer: (Long) -> Unit,
+    isHost: Boolean,
+    onModerateViewer: (Long, LiveModAction) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -589,7 +596,7 @@ fun LiveModerationBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 260.dp, max = 480.dp)
+                .heightIn(min = 260.dp, max = 520.dp)
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
@@ -639,7 +646,7 @@ fun LiveModerationBottomSheet(
                         fontSize = 14.sp
                     )
                     Text(
-                        text = "Viewer profiles appear here when reported by the live server.",
+                        text = "Active viewer profiles appear here in real time from /api/live/:id/sync.",
                         color = Color.White.copy(alpha = 0.6f),
                         fontFamily = InterFontFamily,
                         fontSize = 12.sp,
@@ -652,79 +659,136 @@ fun LiveModerationBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(viewers, key = { it.userId }) { member ->
-                        Row(
+                        val isMod = member.role == LiveRole.MODERATOR
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(SheetSurface)
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF3A3B3C)),
-                                contentAlignment = Alignment.Center
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (!member.avatarUrl.isNullOrBlank()) {
-                                    AsyncImage(
-                                        model = member.avatarUrl,
-                                        contentDescription = member.displayName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
-                                    Text(
-                                        text = (member.displayName.firstOrNull() ?: 'V').uppercase(),
-                                        color = Color.White,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF3A3B3C)),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
-                                        text = member.displayName,
-                                        color = Color.White,
-                                        fontFamily = InterFontFamily,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 14.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (member.isVerified) {
-                                        VerifiedBadge(size = 13.dp)
+                                    if (!member.avatarUrl.isNullOrBlank()) {
+                                        AsyncImage(
+                                            model = member.avatarUrl,
+                                            contentDescription = member.displayName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Text(
+                                            text = (member.displayName.firstOrNull() ?: 'V').uppercase(),
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
-                                if (member.handle.isNotBlank()) {
-                                    Text(
-                                        text = "@${member.handle}",
-                                        color = Color.White.copy(alpha = 0.6f),
-                                        fontFamily = InterFontFamily,
-                                        fontSize = 12.sp
-                                    )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Text(
+                                            text = member.displayName,
+                                            color = Color.White,
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (member.isVerified) {
+                                            VerifiedBadge(size = 13.dp)
+                                        }
+                                        if (isMod) {
+                                            Text(
+                                                text = "MOD",
+                                                color = Color.Black,
+                                                fontFamily = InterFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 9.sp,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(Color(0xFF64DFDF))
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                    if (member.handle.isNotBlank()) {
+                                        Text(
+                                            text = "@${member.handle}",
+                                            color = Color.White.copy(alpha = 0.6f),
+                                            fontFamily = InterFontFamily,
+                                            fontSize = 12.sp
+                                        )
+                                    }
                                 }
                             }
-                            IconButton(onClick = { onRemoveViewer(member.userId) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PersonRemove,
-                                    contentDescription = "Remove viewer",
-                                    tint = Color.White.copy(alpha = 0.85f)
-                                )
-                            }
-                            TextButton(onClick = { onBlockViewer(member.userId) }) {
-                                Text(
-                                    text = "Block",
-                                    color = Color(0xFFFF6B6B),
-                                    fontFamily = InterFontFamily,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 12.sp
-                                )
+
+                            if (member.role != LiveRole.BROADCASTER) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (isHost) {
+                                        TextButton(
+                                            onClick = {
+                                                onModerateViewer(
+                                                    member.userId,
+                                                    if (isMod) LiveModAction.DEMOTE_MOD else LiveModAction.PROMOTE_MOD
+                                                )
+                                            },
+                                            modifier = Modifier.testTag(
+                                                if (isMod) "live_demote_mod_${member.userId}" else "live_promote_mod_${member.userId}"
+                                            )
+                                        ) {
+                                            Text(
+                                                text = if (isMod) "Remove Mod" else "Make Mod",
+                                                color = Color(0xFF64DFDF),
+                                                fontFamily = InterFontFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { onModerateViewer(member.userId, LiveModAction.KICK) },
+                                        modifier = Modifier.testTag("live_kick_${member.userId}")
+                                    ) {
+                                        Text(
+                                            text = "Kick",
+                                            color = Color(0xFFFFD166),
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { onModerateViewer(member.userId, LiveModAction.BLOCK) },
+                                        modifier = Modifier.testTag("live_block_${member.userId}")
+                                    ) {
+                                        Text(
+                                            text = "Block",
+                                            color = Color(0xFFFF6B6B),
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

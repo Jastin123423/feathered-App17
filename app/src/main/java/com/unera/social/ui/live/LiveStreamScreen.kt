@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -30,24 +31,34 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,11 +75,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -80,9 +93,12 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import com.unera.social.data.live.LiveModAction
 import com.unera.social.data.live.LiveReactionType
 import com.unera.social.data.live.LiveRole
 import com.unera.social.data.live.LiveSessionCoordinator
+import com.unera.social.data.live.LiveStreamSession
 import com.unera.social.data.live.LiveStreamStatus
 import com.unera.social.data.live.LiveUiState
 import com.unera.social.model.User
@@ -96,12 +112,11 @@ private val LiveScreenBg = Color(0xFF0A0A0D)
 private val LiveRedPrimary = Color(0xFFFE2C55)
 
 /**
- * Full-screen immersive vertical 9:16 Live Streaming experience (TikTok LIVE / Instagram Live style).
- *
- * - Keeps video surface composition isolated from high-frequency floating comments & heart particles.
- * - Adapts gracefully to phones and wide tablet/desktop windows using `BoxWithConstraints`.
- * - Uses real WebRTC `SurfaceViewRenderer` for broadcaster preview and Media3 `ExoPlayer` for viewer playback.
- * - Never fabricates viewer counts, comments, or wallet balances.
+ * Full-screen immersive vertical 9:16 Live Streaming experience connected to:
+ * - `GET/POST /api/live/streams` (active streams, replays, start broadcast)
+ * - `GET/PATCH/POST/DELETE /api/live/:id` (details, heartbeat/title edit, end+save_recording, delete)
+ * - `GET /api/live/:id/sync` (unified comments, deletions, reactions, viewers, WebRTC signals)
+ * - `POST/DELETE /api/live/:id/comment`, `POST /api/live/:id/react`, `POST /api/live/:id/signal`, `POST /api/live/:id/moderate`
  */
 @Composable
 fun LiveStreamOverlayHost(
@@ -115,6 +130,7 @@ fun LiveStreamOverlayHost(
 
     val context = LocalContext.current
     val localVideoTrack by coordinator.localVideoTrack.collectAsState()
+    val remoteVideoTrack by coordinator.remoteVideoTrack.collectAsState()
     val permissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -168,16 +184,21 @@ fun LiveStreamOverlayHost(
 
             if (uiState.showSetupSheet) {
                 LiveBroadcastSetupContent(
+                    currentUserId = currentUser.id,
                     localVideoTrack = localVideoTrack,
                     eglBaseContext = coordinator.eglBaseContext,
                     micEnabled = uiState.micEnabled,
                     cameraEnabled = uiState.cameraEnabled,
                     isFrontCamera = uiState.isFrontCamera,
                     errorMessage = uiState.errorMessage,
+                    activeStreams = uiState.activeStreams,
+                    savedReplays = uiState.savedReplays,
                     onToggleMic = { coordinator.toggleMic() },
                     onToggleCamera = { coordinator.toggleCamera() },
                     onFlipCamera = { coordinator.flipCamera() },
                     onGoLive = { title -> coordinator.goLive(title, currentUser, authToken) },
+                    onJoinStream = { streamId -> coordinator.joinStream(streamId, currentUser, authToken) },
+                    onDeleteReplay = { streamId -> coordinator.deleteSavedStream(streamId) },
                     onClose = { coordinator.dismissSetupAndClose() },
                     onRequestPermissions = {
                         permissionsLauncher.launch(
@@ -188,8 +209,10 @@ fun LiveStreamOverlayHost(
                 )
             } else {
                 LiveActiveStageContent(
+                    currentUserId = currentUser.id,
                     uiState = uiState,
                     localVideoTrack = localVideoTrack,
+                    remoteVideoTrack = remoteVideoTrack,
                     eglBaseContext = coordinator.eglBaseContext,
                     formattedViewerCount = coordinator.formatViewerCount(uiState.session?.viewerCount ?: 0),
                     formattedDuration = coordinator.formatDuration(uiState.elapsedSeconds),
@@ -205,11 +228,13 @@ fun LiveStreamOverlayHost(
                     onFlipCamera = { coordinator.flipCamera() },
                     onDeleteComment = { id -> coordinator.deleteComment(id) },
                     onModerateViewer = { uid, action -> coordinator.moderateViewer(uid, action) },
+                    onUpdateTitle = { newTitle -> coordinator.updateStreamTitle(newTitle) },
                     onSetChatSheet = { coordinator.setShowChatSheet(it) },
                     onSetGiftSheet = { coordinator.setShowGiftSheet(it) },
                     onSetModerationSheet = { coordinator.setShowModerationSheet(it) },
+                    onSetTitleDialog = { coordinator.setShowTitleEditDialog(it) },
                     onDismissError = { coordinator.dismissError() },
-                    onEndOrLeave = { coordinator.endOrLeaveLive() },
+                    onEndOrLeave = { saveRecording -> coordinator.endOrLeaveLive(saveRecording) },
                     modifier = stageModifier
                 )
             }
@@ -219,16 +244,21 @@ fun LiveStreamOverlayHost(
 
 @Composable
 private fun LiveBroadcastSetupContent(
+    currentUserId: Long,
     localVideoTrack: VideoTrack?,
     eglBaseContext: EglBase.Context?,
     micEnabled: Boolean,
     cameraEnabled: Boolean,
     isFrontCamera: Boolean,
     errorMessage: String?,
+    activeStreams: List<LiveStreamSession>,
+    savedReplays: List<LiveStreamSession>,
     onToggleMic: () -> Unit,
     onToggleCamera: () -> Unit,
     onFlipCamera: () -> Unit,
     onGoLive: (String) -> Unit,
+    onJoinStream: (String) -> Unit,
+    onDeleteReplay: (String) -> Unit,
     onClose: () -> Unit,
     onRequestPermissions: () -> Unit,
     modifier: Modifier = Modifier
@@ -238,7 +268,6 @@ private fun LiveBroadcastSetupContent(
     BackHandler { onClose() }
 
     Box(modifier = modifier.background(LiveScreenBg)) {
-        // Real camera preview background
         LiveCameraSurface(
             videoTrack = if (cameraEnabled) localVideoTrack else null,
             eglBaseContext = eglBaseContext,
@@ -246,7 +275,6 @@ private fun LiveBroadcastSetupContent(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top & bottom subtle gradient scrims
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -257,12 +285,11 @@ private fun LiveBroadcastSetupContent(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(260.dp)
+                .height(340.dp)
                 .align(Alignment.BottomCenter)
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDD000000))))
         )
 
-        // Header bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -331,7 +358,6 @@ private fun LiveBroadcastSetupContent(
             }
         }
 
-        // Camera permission / error prompt
         if (!errorMessage.isNullOrBlank()) {
             Column(
                 modifier = Modifier
@@ -362,72 +388,206 @@ private fun LiveBroadcastSetupContent(
             }
         }
 
-        // Bottom Go Live controls
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = 20.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0x66000000))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-            ) {
-                if (titleDraft.isEmpty()) {
-                    Text(
-                        text = "Add a title for your live stream…",
-                        color = Color.White.copy(alpha = 0.65f),
-                        fontFamily = InterFontFamily,
-                        fontSize = 15.sp
-                    )
-                }
-                BasicTextField(
-                    value = titleDraft,
-                    onValueChange = { if (it.length <= 100) titleDraft = it },
-                    textStyle = TextStyle(
-                        color = Color.White,
-                        fontFamily = InterFontFamily,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium
-                    ),
-                    cursorBrush = SolidColor(Color.White),
-                    maxLines = 2,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("live_setup_title_input")
+            val discoveryItems = remember(activeStreams, savedReplays) {
+                (activeStreams + savedReplays).distinctBy { it.id }
+            }
+            if (discoveryItems.isNotEmpty()) {
+                Text(
+                    text = if (activeStreams.isNotEmpty()) "Live Now & Replays" else "Saved Replays",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp)
                 )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(discoveryItems, key = { it.id }) { stream ->
+                        DiscoveryStreamCard(
+                            stream = stream,
+                            isOwner = stream.broadcasterId == currentUserId && currentUserId > 0L,
+                            onOpen = { onJoinStream(stream.id) },
+                            onDeleteReplay = { onDeleteReplay(stream.id) }
+                        )
+                    }
+                }
             }
 
-            Button(
-                onClick = { onGoLive(titleDraft) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = LiveRedPrimary,
-                    contentColor = Color.White
-                ),
-                shape = RoundedCornerShape(50),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("live_go_live_btn")
+            Column(
+                modifier = Modifier.padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.RadioButtonChecked,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0x66000000))
+                        .border(0.5.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    if (titleDraft.isEmpty()) {
+                        Text(
+                            text = "Add a title for your live stream…",
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontFamily = InterFontFamily,
+                            fontSize = 15.sp
+                        )
+                    }
+                    BasicTextField(
+                        value = titleDraft,
+                        onValueChange = { if (it.length <= 100) titleDraft = it },
+                        textStyle = TextStyle(
+                            color = Color.White,
+                            fontFamily = InterFontFamily,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        cursorBrush = SolidColor(Color.White),
+                        maxLines = 2,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("live_setup_title_input")
+                    )
+                }
+
+                Button(
+                    onClick = { onGoLive(titleDraft) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = LiveRedPrimary,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("live_go_live_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.RadioButtonChecked,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Go Live",
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoveryStreamCard(
+    stream: LiveStreamSession,
+    isOwner: Boolean,
+    onOpen: () -> Unit,
+    onDeleteReplay: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0x9918191C))
+            .border(
+                0.5.dp,
+                if (stream.isReplay) Color.White.copy(alpha = 0.18f) else LiveRedPrimary.copy(alpha = 0.65f),
+                RoundedCornerShape(12.dp)
+            )
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag("live_discovery_${stream.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF2B2B30)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!stream.broadcasterAvatar.isNullOrBlank()) {
+                AsyncImage(
+                    model = stream.broadcasterAvatar,
+                    contentDescription = stream.broadcasterName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        Column(modifier = Modifier.padding(end = 2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
                 Text(
-                    text = "Go Live",
+                    text = if (stream.isReplay) "REPLAY" else "LIVE",
+                    color = Color.White,
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
+                    fontSize = 9.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(if (stream.isReplay) Color(0xFF4B5563) else LiveRedPrimary)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+                if (!stream.isReplay) {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.75f),
+                        modifier = Modifier.size(11.dp)
+                    )
+                    Text(
+                        text = stream.viewerCount.toString(),
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 10.sp
+                    )
+                }
+            }
+            Text(
+                text = stream.title.ifBlank { stream.broadcasterName },
+                color = Color.White,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (isOwner && stream.isReplay) {
+            IconButton(
+                onClick = onDeleteReplay,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Delete replay",
+                    tint = Color(0xFFFF6B6B),
+                    modifier = Modifier.size(17.dp)
                 )
             }
         }
@@ -436,8 +596,10 @@ private fun LiveBroadcastSetupContent(
 
 @Composable
 private fun LiveActiveStageContent(
+    currentUserId: Long,
     uiState: LiveUiState,
     localVideoTrack: VideoTrack?,
+    remoteVideoTrack: VideoTrack?,
     eglBaseContext: EglBase.Context?,
     formattedViewerCount: String,
     formattedDuration: String,
@@ -450,12 +612,14 @@ private fun LiveActiveStageContent(
     onToggleCamera: () -> Unit,
     onFlipCamera: () -> Unit,
     onDeleteComment: (String) -> Unit,
-    onModerateViewer: (Long, String) -> Unit,
+    onModerateViewer: (Long, LiveModAction) -> Unit,
+    onUpdateTitle: (String) -> Unit,
     onSetChatSheet: (Boolean) -> Unit,
     onSetGiftSheet: (Boolean) -> Unit,
     onSetModerationSheet: (Boolean) -> Unit,
+    onSetTitleDialog: (Boolean) -> Unit,
     onDismissError: () -> Unit,
-    onEndOrLeave: () -> Unit,
+    onEndOrLeave: (saveRecording: Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val session = uiState.session
@@ -465,14 +629,16 @@ private fun LiveActiveStageContent(
     var commentDraft by remember { mutableStateOf("") }
     var showReactionPicker by remember { mutableStateOf(false) }
     var showEndConfirmDialog by remember { mutableStateOf(false) }
+    var saveRecordingChecked by remember { mutableStateOf(true) }
 
     BackHandler {
         when {
             uiState.showChatSheet -> onSetChatSheet(false)
             uiState.showGiftSheet -> onSetGiftSheet(false)
             uiState.showModerationSheet -> onSetModerationSheet(false)
-            isBroadcaster -> showEndConfirmDialog = true
-            else -> onEndOrLeave()
+            uiState.showTitleEditDialog -> onSetTitleDialog(false)
+            isBroadcaster && session?.isReplay == false -> showEndConfirmDialog = true
+            else -> onEndOrLeave(true)
         }
     }
 
@@ -486,22 +652,38 @@ private fun LiveActiveStageContent(
                 if (showReactionPicker) showReactionPicker = false
             }
     ) {
-        // 1. Video layer (isolated from overlay/comment recompositions)
-        if (isBroadcaster || session == null) {
-            LiveCameraSurface(
-                videoTrack = if (uiState.cameraEnabled) localVideoTrack else null,
-                eglBaseContext = eglBaseContext,
-                mirror = uiState.isFrontCamera,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            LiveViewerPlayerSurface(
-                playbackUrl = session.playbackUrl,
-                modifier = Modifier.fillMaxSize()
-            )
+        // 1. Video layer: Broadcaster camera | Viewer live WebRTC track | Replay ExoPlayer
+        when {
+            isBroadcaster && session?.isReplay == false -> {
+                LiveCameraSurface(
+                    videoTrack = if (uiState.cameraEnabled) localVideoTrack else null,
+                    eglBaseContext = eglBaseContext,
+                    mirror = uiState.isFrontCamera,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            remoteVideoTrack != null && eglBaseContext != null && session?.isReplay == false -> {
+                LiveCameraSurface(
+                    videoTrack = remoteVideoTrack,
+                    eglBaseContext = eglBaseContext,
+                    mirror = false,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            else -> {
+                LiveViewerPlayerSurface(
+                    playbackUrl = session?.playbackUrl,
+                    waitingMessage = when {
+                        uiState.status == LiveStreamStatus.ENDED -> "This live stream has ended."
+                        uiState.kickedOrBlockedMessage != null -> uiState.kickedOrBlockedMessage
+                        else -> "Connecting to broadcaster video…"
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
-        // 2. Subtle top & bottom gradient scrims for crisp readability
+        // 2. Gradient scrims
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -517,7 +699,7 @@ private fun LiveActiveStageContent(
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD9000000))))
         )
 
-        // 3. Connecting loader indicator (when actively connecting)
+        // 3. Connecting loader indicator
         if (uiState.status == LiveStreamStatus.CONNECTING) {
             Box(
                 modifier = Modifier
@@ -546,7 +728,7 @@ private fun LiveActiveStageContent(
             }
         }
 
-        // 4. Top overlay + honest backend/error notice + transient follower/gift banner
+        // 4. Top overlay + notices + banner
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -561,9 +743,41 @@ private fun LiveActiveStageContent(
                 isFollowLoading = uiState.isFollowRequestInFlight,
                 onFollowClick = onFollowClick,
                 onCloseClick = {
-                    if (isBroadcaster) showEndConfirmDialog = true else onEndOrLeave()
+                    if (isBroadcaster && session?.isReplay == false) {
+                        showEndConfirmDialog = true
+                    } else {
+                        onEndOrLeave(true)
+                    }
                 }
             )
+
+            // Host quick title edit trigger
+            if (isBroadcaster && session?.isReplay == false) {
+                Row(
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x55000000))
+                        .clickable { onSetTitleDialog(true) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("live_edit_title_btn"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Edit stream title",
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "Edit title",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontFamily = InterFontFamily,
+                        fontSize = 11.sp
+                    )
+                }
+            }
 
             AnimatedVisibility(
                 visible = !uiState.backendNotice.isNullOrBlank(),
@@ -572,7 +786,7 @@ private fun LiveActiveStageContent(
             ) {
                 Row(
                     modifier = Modifier
-                        .padding(horizontal = 12.dp)
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xB8202227))
                         .border(0.5.dp, Color(0x55FFD166), RoundedCornerShape(12.dp))
@@ -627,7 +841,7 @@ private fun LiveActiveStageContent(
         }
 
         // 5. Right-side broadcaster vertical control rail
-        if (isBroadcaster) {
+        if (isBroadcaster && session?.isReplay == false) {
             LiveBroadcasterControlsRail(
                 micEnabled = uiState.micEnabled,
                 cameraEnabled = uiState.cameraEnabled,
@@ -642,7 +856,7 @@ private fun LiveActiveStageContent(
             )
         }
 
-        // 6. Floating animated hearts layer (isolated lower-right zone)
+        // 6. Floating animated hearts layer
         LiveFloatingReactionsLayer(
             hearts = uiState.floatingHearts,
             modifier = Modifier
@@ -653,7 +867,7 @@ private fun LiveActiveStageContent(
                 .padding(end = 16.dp, bottom = 76.dp)
         )
 
-        // 7. Bottom section: floating comments + reaction picker + translucent input toolbar
+        // 7. Bottom section
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -675,9 +889,7 @@ private fun LiveActiveStageContent(
             ) {
                 LiveReactionPickerBar(
                     visible = showReactionPicker,
-                    onSelectReaction = { type ->
-                        onReaction(type)
-                    }
+                    onSelectReaction = { type -> onReaction(type) }
                 )
             }
 
@@ -692,14 +904,14 @@ private fun LiveActiveStageContent(
                     }
                 },
                 isSending = uiState.isSendingComment,
-                isBroadcaster = isBroadcaster,
+                isBroadcaster = canModerate,
                 showReactionPicker = showReactionPicker,
                 onToggleReactionPicker = { showReactionPicker = !showReactionPicker },
                 onQuickHeartTap = { onReaction(LiveReactionType.LOVE) },
                 onShareClick = onShare,
                 onGiftClick = { onSetGiftSheet(true) },
                 onOptionsClick = {
-                    if (isBroadcaster) onSetModerationSheet(true) else onSetChatSheet(true)
+                    if (canModerate) onSetModerationSheet(true) else onSetChatSheet(true)
                 },
                 walletEnabled = session?.walletEnabled == true,
                 shareConfirmationVisible = uiState.shareConfirmationVisible
@@ -707,13 +919,13 @@ private fun LiveActiveStageContent(
         }
     }
 
-    // Full chat modal sheet (does not interrupt video playback)
     if (uiState.showChatSheet) {
         LiveChatBottomSheet(
             comments = uiState.comments,
             commentDraft = commentDraft,
             isSending = uiState.isSendingComment,
             canModerate = canModerate,
+            currentUserId = currentUserId,
             onCommentDraftChange = { commentDraft = it },
             onSendComment = {
                 val toSend = commentDraft.trim()
@@ -723,12 +935,11 @@ private fun LiveActiveStageContent(
                 }
             },
             onDeleteComment = onDeleteComment,
-            onBlockUser = { uid -> onModerateViewer(uid, "block") },
+            onBlockUser = { uid -> onModerateViewer(uid, LiveModAction.BLOCK) },
             onDismiss = { onSetChatSheet(false) }
         )
     }
 
-    // Virtual gifting sheet (strictly disabled until server wallet exists)
     if (uiState.showGiftSheet) {
         LiveGiftBottomSheet(
             walletEnabled = session?.walletEnabled == true,
@@ -738,18 +949,88 @@ private fun LiveActiveStageContent(
         )
     }
 
-    // Broadcaster viewers / moderation sheet
     if (uiState.showModerationSheet) {
         LiveModerationBottomSheet(
             viewers = uiState.viewers,
             viewerCount = session?.viewerCount ?: 0,
-            onRemoveViewer = { uid -> onModerateViewer(uid, "remove") },
-            onBlockViewer = { uid -> onModerateViewer(uid, "block") },
+            isHost = isBroadcaster,
+            onModerateViewer = onModerateViewer,
             onDismiss = { onSetModerationSheet(false) }
         )
     }
 
-    // Broadcaster end-broadcast confirmation dialog
+    if (uiState.showTitleEditDialog) {
+        var editedTitle by remember(session?.title) { mutableStateOf(session?.title.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { onSetTitleDialog(false) },
+            containerColor = Color(0xFF1E2025),
+            titleContentColor = Color.White,
+            title = {
+                Text(
+                    text = "Update live title",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = editedTitle,
+                    onValueChange = { if (it.length <= 100) editedTitle = it },
+                    singleLine = true,
+                    placeholder = { Text("Enter stream title") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = LiveRedPrimary,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.3f)
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onUpdateTitle(editedTitle) },
+                    colors = ButtonDefaults.buttonColors(containerColor = LiveRedPrimary),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text("Save", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { onSetTitleDialog(false) }) {
+                    Text("Cancel", color = Color.White.copy(alpha = 0.8f))
+                }
+            }
+        )
+    }
+
+    if (uiState.kickedOrBlockedMessage != null) {
+        AlertDialog(
+            onDismissRequest = { onEndOrLeave(false) },
+            containerColor = Color(0xFF1E2025),
+            titleContentColor = Color.White,
+            textContentColor = Color.White.copy(alpha = 0.85f),
+            title = {
+                Text(
+                    text = "Removed from live",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(text = uiState.kickedOrBlockedMessage, fontFamily = InterFontFamily, fontSize = 14.sp)
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onEndOrLeave(false) },
+                    colors = ButtonDefaults.buttonColors(containerColor = LiveRedPrimary),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text("Close", color = Color.White)
+                }
+            }
+        )
+    }
+
     if (showEndConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showEndConfirmDialog = false },
@@ -764,21 +1045,40 @@ private fun LiveActiveStageContent(
                 )
             },
             text = {
-                Text(
-                    text = if (session?.r2RecordingEnabled == true) {
-                        "Your stream will stop immediately and trigger the server recording workflow."
-                    } else {
-                        "Your live preview will close."
-                    },
-                    fontFamily = InterFontFamily,
-                    fontSize = 14.sp
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Your stream will stop for all viewers and clean up active signaling sessions.",
+                        fontFamily = InterFontFamily,
+                        fontSize = 14.sp
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { saveRecordingChecked = !saveRecordingChecked },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = saveRecordingChecked,
+                            onCheckedChange = { saveRecordingChecked = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = LiveRedPrimary,
+                                uncheckedColor = Color.White.copy(alpha = 0.6f)
+                            )
+                        )
+                        Text(
+                            text = "Save recording as replay",
+                            color = Color.White,
+                            fontFamily = InterFontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         showEndConfirmDialog = false
-                        onEndOrLeave()
+                        onEndOrLeave(saveRecordingChecked)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = LiveRedPrimary),
                     shape = RoundedCornerShape(50),
@@ -871,6 +1171,7 @@ private fun LiveCameraSurface(
 @Composable
 private fun LiveViewerPlayerSurface(
     playbackUrl: String?,
+    waitingMessage: String,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -882,8 +1183,8 @@ private fun LiveViewerPlayerSurface(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "Waiting for broadcaster video stream…",
-                color = Color.White.copy(alpha = 0.7f),
+                text = waitingMessage,
+                color = Color.White.copy(alpha = 0.72f),
                 fontFamily = InterFontFamily,
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center,

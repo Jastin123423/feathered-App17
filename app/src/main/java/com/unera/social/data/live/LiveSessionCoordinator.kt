@@ -15,27 +15,29 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import org.webrtc.EglBase
 import org.webrtc.VideoTrack
 
 /**
  * LiveSessionCoordinator
  *
- * Modular state & side-effect coordinator for the Live Streaming experience so we keep
- * `FeatheredViewModel` minimal and cleanly isolated from high-frequency live updates.
- *
- * Guarantees:
- * - Zero fake viewer counts or locally generated comments.
- * - Real follow/unfollow calls via `UserApiService.followUser` / `unfollowUser`.
- * - Real HTTP calls to `https://featheredsocial.site/api/live/...` via `LiveStreamApiService`.
- * - Explicit `BackendUnavailable` notice if the `/api/live/` endpoints are not deployed yet on the server.
- * - Gift sending strictly disabled unless the backend explicitly returns `wallet_enabled = true`.
- * - Proper camera, coroutine, and overlay cleanup on exit.
+ * Production coordinator connecting the Live Streaming UI & star-topology WebRTC engine
+ * directly to all Feathered backend endpoints:
+ * - GET    /api/live/streams (?status=ended, ?host_id=, ?limit=)
+ * - POST   /api/live/streams
+ * - GET / PATCH / POST / DELETE /api/live/:id
+ * - GET    /api/live/:id/sync
+ * - POST / DELETE /api/live/:id/comment
+ * - POST   /api/live/:id/react (1..25 bursts, kicked/blocked enforced)
+ * - POST   /api/live/:id/signal (star-topology WebRTC viewer <-> host)
+ * - POST   /api/live/:id/moderate (kick, block, promote_mod, demote_mod)
  */
 class LiveSessionCoordinator(
     private val appContext: Context,
-    private val onFollowStateSynced: (targetUserId: Long, isFollowing: Boolean) -> Unit = { _, _ -> }
-) {
+    private val onFollowStateSynced: (targetUserId: Long, isFollowing: Boolean) -> Unit = { _, _ -> },
+    private val onStreamEnded: (streamId: String, playbackUrl: String?) -> Unit = { _, _ -> }
+) : LiveSignalEmitter {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val controller = LiveStreamController()
     val broadcastManager = LiveBroadcastManager(appContext)
@@ -44,14 +46,17 @@ class LiveSessionCoordinator(
     val uiState: StateFlow<LiveUiState> = _uiState.asStateFlow()
 
     val localVideoTrack: StateFlow<VideoTrack?> = broadcastManager.localVideoTrack
+    val remoteVideoTrack: StateFlow<VideoTrack?> = broadcastManager.remoteVideoTrack
     val eglBaseContext: EglBase.Context?
         get() = broadcastManager.eglBaseContext
 
     private var activeUser: User? = null
     private var activeAuthToken: String? = null
-    private var eventsCursor: Long = 0L
+    private var commentCursor: Long = 0L
+    private var signalCursor: Long = 0L
 
-    private var pollJob: Job? = null
+    private var syncJob: Job? = null
+    private var heartbeatJob: Job? = null
     private var maintenanceJob: Job? = null
     private var durationJob: Job? = null
     private var shareBannerJob: Job? = null
@@ -60,7 +65,8 @@ class LiveSessionCoordinator(
         activeUser = currentUser
         activeAuthToken = authToken
         controller.reset()
-        eventsCursor = 0L
+        commentCursor = 0L
+        signalCursor = 0L
         _uiState.value = LiveUiState(
             isOpen = true,
             showSetupSheet = true,
@@ -69,6 +75,38 @@ class LiveSessionCoordinator(
             cameraEnabled = true,
             isFrontCamera = true
         )
+        refreshDiscoveryStreams(currentUser, authToken)
+    }
+
+    fun refreshDiscoveryStreams(currentUser: User? = activeUser, authToken: String? = activeAuthToken) {
+        val user = currentUser ?: return
+        _uiState.update { it.copy(isDiscoveryLoading = true, discoveryError = null) }
+        scope.launch {
+            val activeRes = LiveStreamApiService.listStreams(
+                status = null,
+                limit = 20,
+                userId = user.id,
+                authToken = authToken
+            )
+            val replayRes = LiveStreamApiService.listStreams(
+                status = "ended",
+                limit = 20,
+                userId = user.id,
+                authToken = authToken
+            )
+            _uiState.update { current ->
+                current.copy(
+                    activeStreams = (activeRes as? LiveApiResult.Success)?.data ?: current.activeStreams,
+                    savedReplays = (replayRes as? LiveApiResult.Success)?.data ?: current.savedReplays,
+                    isDiscoveryLoading = false,
+                    discoveryError = when {
+                        activeRes is LiveApiResult.Error -> activeRes.message
+                        activeRes is LiveApiResult.Unauthorized -> activeRes.message
+                        else -> null
+                    }
+                )
+            }
+        }
     }
 
     fun startCameraPreviewIfPermitted(frontCamera: Boolean = true) {
@@ -93,11 +131,11 @@ class LiveSessionCoordinator(
                 showSetupSheet = false,
                 status = LiveStreamStatus.CONNECTING,
                 errorMessage = null,
-                backendNotice = null
+                backendNotice = null,
+                kickedOrBlockedMessage = null
             )
         }
 
-        // Ensure local camera preview is active right away for broadcaster feedback.
         startCameraPreviewIfPermitted(_uiState.value.isFrontCamera)
 
         scope.launch {
@@ -113,6 +151,8 @@ class LiveSessionCoordinator(
                 )
             ) {
                 is LiveApiResult.Success -> {
+                    commentCursor = 0L
+                    signalCursor = 0L
                     val session = result.data.copy(
                         role = LiveRole.BROADCASTER,
                         title = result.data.title.ifBlank { cleanTitle },
@@ -128,53 +168,34 @@ class LiveSessionCoordinator(
                             errorMessage = null
                         )
                     }
-                    startSessionLoops(session.id)
+                    startHostHeartbeatLoop(session.id)
+                    startSessionLoops(session.id, isReplay = false)
                 }
 
                 is LiveApiResult.BackendUnavailable -> {
-                    // Do NOT fake viewer counts or comments. Keep the real camera preview usable
-                    // and clearly inform the broadcaster that the server live API isn't deployed yet.
-                    val localPreviewSession = LiveStreamSession(
-                        id = "preview_local",
-                        title = cleanTitle,
-                        broadcasterId = currentUser.id,
-                        broadcasterName = currentUser.name,
-                        broadcasterHandle = currentUser.username,
-                        broadcasterAvatar = currentUser.profileImageUrl.ifBlank { null },
-                        broadcasterVerified = currentUser.isVerified,
-                        isFollowingBroadcaster = false,
-                        role = LiveRole.BROADCASTER,
-                        status = LiveStreamStatus.BACKEND_UNAVAILABLE,
-                        viewerCount = 0,
-                        startedAtEpochMs = System.currentTimeMillis(),
-                        r2RecordingEnabled = false,
-                        walletEnabled = false
-                    )
                     _uiState.update {
                         it.copy(
-                            session = localPreviewSession,
                             status = LiveStreamStatus.BACKEND_UNAVAILABLE,
-                            backendNotice = "Live backend (/api/live/create) is not deployed yet. Camera preview is active locally; no viewers or comments are connected."
+                            backendNotice = result.message
                         )
                     }
-                    startMaintenanceLoop()
                 }
 
                 is LiveApiResult.Unauthorized -> {
                     _uiState.update {
-                        it.copy(
-                            status = LiveStreamStatus.ERROR,
-                            errorMessage = result.message
-                        )
+                        it.copy(status = LiveStreamStatus.ERROR, errorMessage = result.message)
+                    }
+                }
+
+                is LiveApiResult.Forbidden -> {
+                    _uiState.update {
+                        it.copy(status = LiveStreamStatus.ERROR, errorMessage = result.message)
                     }
                 }
 
                 is LiveApiResult.Error -> {
                     _uiState.update {
-                        it.copy(
-                            status = LiveStreamStatus.ERROR,
-                            errorMessage = result.message
-                        )
+                        it.copy(status = LiveStreamStatus.ERROR, errorMessage = result.message)
                     }
                 }
             }
@@ -185,7 +206,10 @@ class LiveSessionCoordinator(
         activeUser = currentUser
         activeAuthToken = authToken
         controller.reset()
-        eventsCursor = 0L
+        commentCursor = 0L
+        signalCursor = 0L
+        broadcastManager.ensureViewerSurfaceReady()
+
         _uiState.value = LiveUiState(
             isOpen = true,
             showSetupSheet = false,
@@ -196,69 +220,160 @@ class LiveSessionCoordinator(
             when (val res = LiveStreamApiService.fetchStream(streamId, currentUser.id, authToken)) {
                 is LiveApiResult.Success -> {
                     val session = res.data
+                    val isReplay = session.status == LiveStreamStatus.ENDED
                     _uiState.update {
                         it.copy(
                             session = session,
                             status = session.status,
                             reactionCounts = session.reactionCounts,
-                            errorMessage = null
+                            errorMessage = null,
+                            kickedOrBlockedMessage = null
                         )
                     }
-                    if (session.status != LiveStreamStatus.ENDED) {
-                        startSessionLoops(session.id)
+                    if (!isReplay) {
+                        if (session.role == LiveRole.BROADCASTER) {
+                            startCameraPreviewIfPermitted(_uiState.value.isFrontCamera)
+                            startHostHeartbeatLoop(session.id)
+                        } else if (session.broadcasterId > 0L) {
+                            broadcastManager.startViewerConnection(session.broadcasterId, this@LiveSessionCoordinator)
+                        }
+                        startSessionLoops(session.id, isReplay = false)
+                    } else {
+                        // Load historical comments/reactions for replay view without polling loops.
+                        loadReplayMetadata(session.id)
+                    }
+                }
+
+                is LiveApiResult.Forbidden -> {
+                    _uiState.update {
+                        it.copy(
+                            status = LiveStreamStatus.ERROR,
+                            kickedOrBlockedMessage = if (res.isKickedOrBlocked) res.message else null,
+                            errorMessage = res.message
+                        )
                     }
                 }
 
                 is LiveApiResult.BackendUnavailable -> {
                     _uiState.update {
-                        it.copy(
-                            status = LiveStreamStatus.BACKEND_UNAVAILABLE,
-                            backendNotice = res.message
-                        )
+                        it.copy(status = LiveStreamStatus.BACKEND_UNAVAILABLE, backendNotice = res.message)
                     }
                 }
 
                 is LiveApiResult.Unauthorized -> {
                     _uiState.update {
-                        it.copy(
-                            status = LiveStreamStatus.ERROR,
-                            errorMessage = res.message
-                        )
+                        it.copy(status = LiveStreamStatus.ERROR, errorMessage = res.message)
                     }
                 }
 
                 is LiveApiResult.Error -> {
                     _uiState.update {
-                        it.copy(
-                            status = LiveStreamStatus.ERROR,
-                            errorMessage = res.message
-                        )
+                        it.copy(status = LiveStreamStatus.ERROR, errorMessage = res.message)
                     }
                 }
             }
         }
     }
 
-    fun sendComment(rawText: String) {
+    private fun loadReplayMetadata(streamId: String) {
+        val user = activeUser ?: return
+        scope.launch {
+            when (
+                val res = LiveStreamApiService.syncStream(
+                    streamId = streamId,
+                    afterCommentId = 0L,
+                    afterSignalId = 0L,
+                    userId = user.id,
+                    authToken = activeAuthToken
+                )
+            ) {
+                is LiveApiResult.Success -> {
+                    val payload = res.data
+                    _uiState.update { current ->
+                        val (chat, _) = controller.mergeComments(
+                            currentChat = current.comments,
+                            currentOverlay = emptyList(),
+                            incoming = payload.comments,
+                            deletedCommentIds = payload.deletedCommentIds,
+                            blockedUserIds = current.blockedUserIds
+                        )
+                        current.copy(
+                            comments = chat,
+                            reactionCounts = if (payload.reactionCounts.isNotEmpty()) payload.reactionCounts else current.reactionCounts,
+                            session = current.session?.copy(
+                                viewerCount = payload.viewerCount,
+                                playbackUrl = payload.playbackUrl ?: current.session.playbackUrl
+                            )
+                        )
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun updateStreamTitle(newTitle: String) {
+        val clean = newTitle.trim()
+        val session = _uiState.value.session ?: return
+        val user = activeUser ?: return
+        if (session.role != LiveRole.BROADCASTER) return
+
+        _uiState.update {
+            it.copy(
+                showTitleEditDialog = false,
+                session = it.session?.copy(title = clean)
+            )
+        }
+        scope.launch {
+            val res = LiveStreamApiService.patchStream(
+                streamId = session.id,
+                title = clean,
+                userId = user.id,
+                authToken = activeAuthToken
+            )
+            if (res is LiveApiResult.Error) {
+                _uiState.update { it.copy(errorMessage = res.message) }
+            }
+        }
+    }
+
+    fun deleteSavedStream(streamId: String) {
+        val user = activeUser ?: return
+        scope.launch {
+            when (val res = LiveStreamApiService.deleteStream(streamId, user.id, activeAuthToken)) {
+                is LiveApiResult.Success -> {
+                    _uiState.update { current ->
+                        current.copy(
+                            savedReplays = current.savedReplays.filterNot { it.id == streamId },
+                            activeStreams = current.activeStreams.filterNot { it.id == streamId }
+                        )
+                    }
+                    if (_uiState.value.session?.id == streamId) {
+                        dismissSetupAndClose()
+                    }
+                }
+                is LiveApiResult.Error -> _uiState.update { it.copy(errorMessage = res.message) }
+                is LiveApiResult.Forbidden -> _uiState.update { it.copy(errorMessage = res.message) }
+                else -> Unit
+            }
+        }
+    }
+
+    fun sendComment(rawText: String, type: String = "comment") {
         val text = rawText.trim()
         if (text.isBlank()) return
-        val state = _uiState.value
-        val session = state.session ?: return
+        val session = _uiState.value.session ?: return
         val user = activeUser ?: return
 
-        if (state.status == LiveStreamStatus.BACKEND_UNAVAILABLE) {
-            _uiState.update {
-                it.copy(errorMessage = "Comments require the live backend (/api/live/${session.id}/comments).")
-            }
-            return
+        if (type == "comment") {
+            _uiState.update { it.copy(isSendingComment = true, errorMessage = null) }
         }
-
-        _uiState.update { it.copy(isSendingComment = true, errorMessage = null) }
         scope.launch {
             when (
                 val res = LiveStreamApiService.sendComment(
                     streamId = session.id,
                     text = text,
+                    type = type,
                     userId = user.id,
                     authToken = activeAuthToken
                 )
@@ -279,31 +394,24 @@ class LiveSessionCoordinator(
                     }
                 }
 
-                is LiveApiResult.BackendUnavailable -> {
-                    _uiState.update {
-                        it.copy(
-                            isSendingComment = false,
-                            backendNotice = res.message
-                        )
+                is LiveApiResult.Forbidden -> {
+                    if (res.isKickedOrBlocked) {
+                        handleKickedOrBlocked(res.message)
+                    } else {
+                        _uiState.update { it.copy(isSendingComment = false, errorMessage = res.message) }
                     }
                 }
 
                 is LiveApiResult.Unauthorized -> {
-                    _uiState.update {
-                        it.copy(
-                            isSendingComment = false,
-                            errorMessage = res.message
-                        )
-                    }
+                    _uiState.update { it.copy(isSendingComment = false, errorMessage = res.message) }
+                }
+
+                is LiveApiResult.BackendUnavailable -> {
+                    _uiState.update { it.copy(isSendingComment = false, backendNotice = res.message) }
                 }
 
                 is LiveApiResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            isSendingComment = false,
-                            errorMessage = res.message
-                        )
-                    }
+                    _uiState.update { it.copy(isSendingComment = false, errorMessage = res.message) }
                 }
             }
         }
@@ -311,22 +419,14 @@ class LiveSessionCoordinator(
 
     fun triggerReaction(type: LiveReactionType) {
         val state = _uiState.value
-        val session = state.session
-        // Local animation particle feedback is immediate and capped; server counts sync in batches.
+        if (state.kickedOrBlockedMessage != null) return
         _uiState.update { current ->
             val (counts, hearts) = controller.recordLocalReaction(
                 type = type,
                 currentCounts = current.reactionCounts,
                 currentHearts = current.floatingHearts
             )
-            current.copy(
-                reactionCounts = if (session != null && current.status != LiveStreamStatus.BACKEND_UNAVAILABLE) {
-                    counts
-                } else {
-                    current.reactionCounts
-                },
-                floatingHearts = hearts
-            )
+            current.copy(reactionCounts = counts, floatingHearts = hearts)
         }
     }
 
@@ -363,9 +463,11 @@ class LiveSessionCoordinator(
             }
             if (ok) {
                 onFollowStateSynced(session.broadcasterId, target)
+                if (target && session.status == LiveStreamStatus.LIVE) {
+                    sendComment("${user.name} started following", type = "follow")
+                }
                 _uiState.update { it.copy(isFollowRequestInFlight = false) }
             } else {
-                // Roll back optimistic toggle if backend failed.
                 _uiState.update {
                     it.copy(
                         session = it.session?.copy(isFollowingBroadcaster = previous),
@@ -380,45 +482,119 @@ class LiveSessionCoordinator(
     fun deleteComment(commentId: String) {
         val session = _uiState.value.session ?: return
         val user = activeUser ?: return
-        if (session.role != LiveRole.BROADCASTER && session.role != LiveRole.MODERATOR) return
+        val comment = _uiState.value.comments.firstOrNull { it.id == commentId }
+        val isAllowed = session.role == LiveRole.BROADCASTER ||
+            session.role == LiveRole.MODERATOR ||
+            (comment != null && comment.userId == user.id)
+        if (!isAllowed) return
 
         _uiState.update { current ->
             val (chat, overlay) = controller.removeCommentById(current.comments, current.overlayComments, commentId)
             current.copy(comments = chat, overlayComments = overlay)
         }
 
-        if (_uiState.value.status == LiveStreamStatus.BACKEND_UNAVAILABLE) return
         scope.launch {
-            LiveStreamApiService.deleteComment(session.id, commentId, user.id, activeAuthToken)
+            val res = LiveStreamApiService.deleteComment(session.id, commentId, user.id, activeAuthToken)
+            if (res is LiveApiResult.Error) {
+                _uiState.update { it.copy(errorMessage = res.message) }
+            }
         }
     }
 
-    fun moderateViewer(targetUserId: Long, action: String) {
+    fun moderateViewer(targetUserId: Long, action: LiveModAction) {
         val session = _uiState.value.session ?: return
         val user = activeUser ?: return
         if (session.role != LiveRole.BROADCASTER && session.role != LiveRole.MODERATOR) return
         if (targetUserId <= 0L || targetUserId == user.id) return
 
         _uiState.update { current ->
-            val updatedBlocked = if (action == "block") current.blockedUserIds + targetUserId else current.blockedUserIds
-            val (chat, overlay) = controller.removeCommentsByUser(current.comments, current.overlayComments, targetUserId)
-            current.copy(
-                blockedUserIds = updatedBlocked,
-                comments = chat,
-                overlayComments = overlay,
-                viewers = current.viewers.filterNot { it.userId == targetUserId }
-            )
+            when (action) {
+                LiveModAction.KICK, LiveModAction.BLOCK -> {
+                    val updatedBlocked = if (action == LiveModAction.BLOCK) {
+                        current.blockedUserIds + targetUserId
+                    } else {
+                        current.blockedUserIds
+                    }
+                    val (chat, overlay) = controller.removeCommentsByUser(
+                        current.comments,
+                        current.overlayComments,
+                        targetUserId
+                    )
+                    if (session.role == LiveRole.BROADCASTER) {
+                        broadcastManager.closeHostViewerPeer(targetUserId)
+                    }
+                    current.copy(
+                        blockedUserIds = updatedBlocked,
+                        comments = chat,
+                        overlayComments = overlay,
+                        viewers = current.viewers.filterNot { it.userId == targetUserId }
+                    )
+                }
+                LiveModAction.PROMOTE_MOD -> {
+                    val (viewers, comments) = controller.updateViewerRole(
+                        current.viewers,
+                        current.comments,
+                        targetUserId,
+                        LiveRole.MODERATOR
+                    )
+                    current.copy(viewers = viewers, comments = comments)
+                }
+                LiveModAction.DEMOTE_MOD -> {
+                    val (viewers, comments) = controller.updateViewerRole(
+                        current.viewers,
+                        current.comments,
+                        targetUserId,
+                        LiveRole.VIEWER
+                    )
+                    current.copy(viewers = viewers, comments = comments)
+                }
+            }
         }
 
-        if (_uiState.value.status == LiveStreamStatus.BACKEND_UNAVAILABLE) return
         scope.launch {
-            LiveStreamApiService.moderateViewer(session.id, targetUserId, action, user.id, activeAuthToken)
+            val res = LiveStreamApiService.moderateViewer(
+                streamId = session.id,
+                targetUserId = targetUserId,
+                action = action,
+                userId = user.id,
+                authToken = activeAuthToken
+            )
+            if (res is LiveApiResult.Error || res is LiveApiResult.Forbidden) {
+                val msg = when (res) {
+                    is LiveApiResult.Error -> res.message
+                    is LiveApiResult.Forbidden -> res.message
+                    else -> ""
+                }
+                if (msg.isNotBlank()) _uiState.update { it.copy(errorMessage = msg) }
+            }
         }
+    }
+
+    override fun onSendSignal(toUserId: Long, type: String, payload: JSONObject) {
+        val session = _uiState.value.session ?: return
+        val user = activeUser ?: return
+        scope.launch {
+            val res = LiveStreamApiService.sendSignal(
+                streamId = session.id,
+                toUserId = toUserId,
+                type = type,
+                payload = payload,
+                userId = user.id,
+                authToken = activeAuthToken
+            )
+            if (res is LiveApiResult.Forbidden && res.isKickedOrBlocked) {
+                handleKickedOrBlocked(res.message)
+            }
+        }
+    }
+
+    override fun onViewerWebRtcStateChanged(connected: Boolean) {
+        _uiState.update { it.copy(isStreamConnectedViaWebRtc = connected) }
     }
 
     fun shareCurrentStream(context: Context) {
         val session = _uiState.value.session
-        val shareText = if (session != null && session.id != "preview_local") {
+        val shareText = if (session != null) {
             "Watch ${session.broadcasterName} LIVE on Feathered: https://featheredsocial.site/live/${session.id}"
         } else {
             "Join live moments on Feathered: https://featheredsocial.site"
@@ -470,39 +646,63 @@ class LiveSessionCoordinator(
         _uiState.update { it.copy(showModerationSheet = show) }
     }
 
+    fun setShowTitleEditDialog(show: Boolean) {
+        _uiState.update { it.copy(showTitleEditDialog = show) }
+    }
+
     fun dismissError() {
         _uiState.update { it.copy(errorMessage = null) }
     }
 
-    fun endOrLeaveLive() {
+    fun endOrLeaveLive(saveRecording: Boolean = true) {
         val state = _uiState.value
         val session = state.session
         val user = activeUser
         val isBroadcaster = session?.role == LiveRole.BROADCASTER
 
         stopLoops()
-        broadcastManager.stop()
 
-        if (isBroadcaster && session != null && session.id != "preview_local" && user != null) {
-            scope.launch {
-                val res = LiveStreamApiService.endStream(session.id, user.id, activeAuthToken)
-                val recordingMsg = when (res) {
-                    is LiveApiResult.Success -> {
-                        if (res.data.r2RecordingTriggered) {
-                            "Recording saved to processing queue."
+        if (session != null && user != null && session.status != LiveStreamStatus.ENDED) {
+            if (isBroadcaster) {
+                broadcastManager.stop()
+                scope.launch {
+                    val res = LiveStreamApiService.endStream(
+                        streamId = session.id,
+                        saveRecording = saveRecording,
+                        userId = user.id,
+                        authToken = activeAuthToken
+                    )
+                    val recordingMsg = when (res) {
+                        is LiveApiResult.Success -> if (res.data.saveRecordingRequested) {
+                            "Broadcast ended & recording saved."
                         } else {
-                            null
+                            "Broadcast ended."
                         }
+                        else -> null
                     }
-                    else -> null
+                    val endedPlaybackUrl = (res as? LiveApiResult.Success)?.data?.playbackUrl
+                    onStreamEnded(session.id, endedPlaybackUrl)
+                    _uiState.value = LiveUiState(lastRecordingMessage = recordingMsg)
+                    controller.reset()
                 }
-                _uiState.value = LiveUiState(lastRecordingMessage = recordingMsg)
-                controller.reset()
+                return
+            } else if (session.broadcasterId > 0L) {
+                // Best-effort viewer leave signal before tearing down peer connection
+                scope.launch {
+                    LiveStreamApiService.sendSignal(
+                        streamId = session.id,
+                        toUserId = session.broadcasterId,
+                        type = "leave",
+                        userId = user.id,
+                        authToken = activeAuthToken
+                    )
+                }
             }
-        } else {
-            _uiState.value = LiveUiState()
-            controller.reset()
         }
+
+        broadcastManager.stop()
+        _uiState.value = LiveUiState()
+        controller.reset()
     }
 
     fun dismissSetupAndClose() {
@@ -512,28 +712,84 @@ class LiveSessionCoordinator(
         _uiState.value = LiveUiState()
     }
 
-    private fun startSessionLoops(streamId: String) {
+    private fun handleKickedOrBlocked(message: String) {
+        stopLoops()
+        broadcastManager.stop()
+        _uiState.update {
+            it.copy(
+                status = LiveStreamStatus.ENDED,
+                kickedOrBlockedMessage = message,
+                errorMessage = message,
+                showChatSheet = false,
+                showGiftSheet = false,
+                showModerationSheet = false
+            )
+        }
+    }
+
+    private fun startHostHeartbeatLoop(streamId: String) {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive) {
+                delay(15_000L)
+                val user = activeUser ?: break
+                if (_uiState.value.status != LiveStreamStatus.LIVE) continue
+                LiveStreamApiService.patchStream(
+                    streamId = streamId,
+                    title = null,
+                    userId = user.id,
+                    authToken = activeAuthToken
+                )
+            }
+        }
+    }
+
+    private fun startSessionLoops(streamId: String, isReplay: Boolean) {
+        if (isReplay) return
         startMaintenanceLoop()
         startDurationLoop()
-        pollJob?.cancel()
-        pollJob = scope.launch {
+        syncJob?.cancel()
+        syncJob = scope.launch {
             while (isActive) {
                 val user = activeUser ?: break
-                val res = LiveStreamApiService.pollEvents(
+                val res = LiveStreamApiService.syncStream(
                     streamId = streamId,
-                    afterCursor = eventsCursor,
+                    afterCommentId = commentCursor,
+                    afterSignalId = signalCursor,
                     userId = user.id,
                     authToken = activeAuthToken
                 )
                 when (res) {
                     is LiveApiResult.Success -> {
                         val payload = res.data
-                        eventsCursor = maxOf(eventsCursor, payload.cursor)
+                        if (payload.isKickedOrBlocked) {
+                            handleKickedOrBlocked(
+                                payload.moderationNotice ?: "You have been removed from this live stream."
+                            )
+                            break
+                        }
+
+                        commentCursor = maxOf(commentCursor, payload.lastCommentCursor)
+                        signalCursor = maxOf(signalCursor, payload.lastSignalCursor)
+
+                        val isHost = _uiState.value.session?.role == LiveRole.BROADCASTER
+                        for (signal in payload.signals) {
+                            if (!controller.markSignalSeen(signal.id)) continue
+                            if (signal.fromUserId > 0L && signal.fromUserId == user.id) continue
+                            if (signal.toUserId > 0L && signal.toUserId != user.id) continue
+                            if (isHost) {
+                                broadcastManager.handleHostSignal(signal, this@LiveSessionCoordinator)
+                            } else {
+                                broadcastManager.handleViewerSignal(signal, this@LiveSessionCoordinator)
+                            }
+                        }
+
                         _uiState.update { current ->
                             val (chat, overlay) = controller.mergeComments(
                                 currentChat = current.comments,
                                 currentOverlay = current.overlayComments,
                                 incoming = payload.comments,
+                                deletedCommentIds = payload.deletedCommentIds,
                                 blockedUserIds = current.blockedUserIds
                             )
                             val (reactions, hearts) = controller.applyRemoteReactionCounts(
@@ -541,25 +797,22 @@ class LiveSessionCoordinator(
                                 currentCounts = current.reactionCounts,
                                 currentHearts = current.floatingHearts
                             )
-                            val banner = when {
-                                !payload.giftNoticeTitle.isNullOrBlank() ->
-                                    controller.createBanner(
-                                        title = payload.giftNoticeTitle,
-                                        subtitle = payload.giftNoticeSubtitle.orEmpty(),
-                                        isGift = true
-                                    )
-                                !payload.newFollowerName.isNullOrBlank() ->
-                                    controller.createBanner(
-                                        title = "${payload.newFollowerName} followed",
-                                        avatarUrl = payload.newFollowerAvatar
-                                    )
-                                else -> current.activeBanner
+                            val latestFollow = payload.comments.lastOrNull { it.isFollowNotice }
+                            val banner = if (latestFollow != null) {
+                                controller.createBanner(
+                                    title = latestFollow.text,
+                                    avatarUrl = latestFollow.avatarUrl
+                                )
+                            } else {
+                                current.activeBanner
                             }
                             current.copy(
                                 status = payload.status,
                                 session = current.session?.copy(
                                     viewerCount = payload.viewerCount,
                                     status = payload.status,
+                                    title = payload.title ?: current.session.title,
+                                    role = payload.myRole ?: current.session.role,
                                     r2RecordingStatus = payload.r2RecordingStatus ?: current.session.r2RecordingStatus,
                                     playbackUrl = payload.playbackUrl ?: current.session.playbackUrl
                                 ),
@@ -567,30 +820,41 @@ class LiveSessionCoordinator(
                                 overlayComments = overlay,
                                 reactionCounts = reactions,
                                 floatingHearts = hearts,
-                                viewers = if (payload.viewers.isNotEmpty()) payload.viewers else current.viewers,
+                                viewers = if (payload.viewers.isNotEmpty() || current.session?.role != LiveRole.VIEWER) {
+                                    payload.viewers
+                                } else {
+                                    current.viewers
+                                },
                                 activeBanner = banner
                             )
                         }
+
                         if (payload.status == LiveStreamStatus.ENDED) {
+                            heartbeatJob?.cancel()
+                            onStreamEnded(streamId, payload.playbackUrl ?: _uiState.value.session?.playbackUrl)
+                            break
+                        }
+                    }
+
+                    is LiveApiResult.Forbidden -> {
+                        if (res.isKickedOrBlocked) {
+                            handleKickedOrBlocked(res.message)
                             break
                         }
                     }
 
                     is LiveApiResult.BackendUnavailable -> {
                         _uiState.update {
-                            it.copy(
-                                status = LiveStreamStatus.BACKEND_UNAVAILABLE,
-                                backendNotice = res.message
-                            )
+                            it.copy(status = LiveStreamStatus.BACKEND_UNAVAILABLE, backendNotice = res.message)
                         }
                         break
                     }
 
                     is LiveApiResult.Error, is LiveApiResult.Unauthorized -> {
-                        // Keep live UI responsive on transient blips; next poll retries cleanly.
+                        // Retry cleanly on next sync tick
                     }
                 }
-                delay(1_500L)
+                delay(1_400L)
             }
         }
     }
@@ -615,34 +879,38 @@ class LiveSessionCoordinator(
             while (isActive) {
                 delay(400L)
                 val now = System.currentTimeMillis()
-
-                // Flush batched reactions to backend on throttled window
                 val currentSession = _uiState.value.session
                 val user = activeUser
                 if (
                     currentSession != null &&
-                    currentSession.id != "preview_local" &&
                     _uiState.value.status == LiveStreamStatus.LIVE &&
+                    _uiState.value.kickedOrBlockedMessage == null &&
                     user != null &&
                     controller.shouldFlushReactionBatch(now)
                 ) {
                     val batch = controller.drainPendingReactionBatch(now)
                     if (batch.isNotEmpty()) {
                         launch {
-                            val res = LiveStreamApiService.sendReactionBatch(
-                                streamId = currentSession.id,
-                                batch = batch,
-                                userId = user.id,
-                                authToken = activeAuthToken
-                            )
-                            if (res is LiveApiResult.Error) {
-                                controller.restoreFailedReactionBatch(batch)
+                            when (
+                                val res = LiveStreamApiService.sendReactionBatch(
+                                    streamId = currentSession.id,
+                                    batch = batch,
+                                    userId = user.id,
+                                    authToken = activeAuthToken
+                                )
+                            ) {
+                                is LiveApiResult.Forbidden -> {
+                                    if (res.isKickedOrBlocked) {
+                                        handleKickedOrBlocked(res.message)
+                                    }
+                                }
+                                is LiveApiResult.Error -> controller.restoreFailedReactionBatch(batch)
+                                else -> Unit
                             }
                         }
                     }
                 }
 
-                // Prune expired overlay comments, floating hearts, and transient banners
                 _uiState.update { current ->
                     val prunedOverlay = controller.pruneOverlayComments(
                         current.overlayComments,
@@ -670,8 +938,10 @@ class LiveSessionCoordinator(
     }
 
     private fun stopLoops() {
-        pollJob?.cancel()
-        pollJob = null
+        syncJob?.cancel()
+        syncJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         maintenanceJob?.cancel()
         maintenanceJob = null
         durationJob?.cancel()

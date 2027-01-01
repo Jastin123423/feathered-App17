@@ -776,6 +776,175 @@ object PostsApiService {
         return Triple(resolvedStatus, goingCount, interestedCount)
     }
 
+    private data class ParsedLiveFields(
+        val isLive: Boolean,
+        val streamId: String?,
+        val status: String?,
+        val viewerCount: Int,
+        val thumbnailUrl: String?,
+        val recordingUrl: String?,
+        val title: String?
+    )
+
+    internal fun stablePostIdFromString(rawKey: String): Long {
+        // Deterministic 64-bit FNV-1a hash mapped to negative space so orphan string IDs
+        // (e.g., "live_<uuid>") never collide with positive SQLite/D1 post IDs or change across refreshes.
+        var hash = -3750763034362895579L // 0xcbf29ce484222325UL.toLong()
+        val prime = 1099511628211L
+        for (ch in rawKey) {
+            hash = hash xor ch.code.toLong()
+            hash *= prime
+        }
+        val positive = hash and Long.MAX_VALUE
+        return -((if (positive == 0L) 1L else positive))
+    }
+
+    private fun resolveStablePostId(obj: JSONObject, rawObj: JSONObject): Long {
+        fun tryPositiveLong(container: JSONObject, key: String): Long? {
+            if (!container.has(key) || container.isNull(key)) return null
+            val asLong = container.optLong(key, Long.MIN_VALUE)
+            if (asLong != Long.MIN_VALUE && asLong > 0L) return asLong
+            val asStr = container.optString(key, "").trim()
+            return asStr.toLongOrNull()?.takeIf { it > 0L }
+        }
+        tryPositiveLong(obj, "id")?.let { return it }
+        tryPositiveLong(rawObj, "id")?.let { return it }
+        tryPositiveLong(obj, "post_id")?.let { return it }
+        tryPositiveLong(rawObj, "post_id")?.let { return it }
+
+        val stringKey = listOf(
+            obj.optString("id", ""),
+            rawObj.optString("id", ""),
+            obj.optString("live_stream_id", ""),
+            rawObj.optString("live_stream_id", ""),
+            obj.optString("stream_id", ""),
+            rawObj.optString("stream_id", ""),
+            obj.optString("feed_key", ""),
+            rawObj.optString("feed_key", "")
+        ).firstOrNull { it.isNotBlank() && !it.equals("null", true) && !it.equals("undefined", true) }
+
+        return if (stringKey != null) stablePostIdFromString(stringKey.trim()) else System.currentTimeMillis()
+    }
+
+    private fun extractLivePostFields(
+        obj: JSONObject,
+        rawObj: JSONObject,
+        metaObj: JSONObject?,
+        postId: Long,
+        mediaUrl: String?
+    ): ParsedLiveFields {
+        fun cleanStr(container: JSONObject?, key: String): String? {
+            if (container == null || !container.has(key) || container.isNull(key)) return null
+            val v = container.optString(key, "").trim()
+            return if (v.isEmpty() || v.equals("null", true) || v.equals("undefined", true)) null else v
+        }
+
+        val liveObj = obj.optJSONObject("live")
+            ?: obj.optJSONObject("stream")
+            ?: obj.optJSONObject("live_stream")
+            ?: metaObj?.optJSONObject("live")
+            ?: metaObj?.optJSONObject("stream")
+            ?: rawObj.optJSONObject("live")
+            ?: rawObj.optJSONObject("stream")
+
+        val candidates = listOfNotNull(liveObj, obj, rawObj, metaObj)
+        fun firstStr(vararg keys: String): String? {
+            for (c in candidates) {
+                for (k in keys) {
+                    cleanStr(c, k)?.let { return it }
+                }
+            }
+            return null
+        }
+
+        val source = firstStr("source").orEmpty().lowercase()
+        val itemType = firstStr("item_type").orEmpty().lowercase()
+        val postTypeRaw = firstStr("post_type").orEmpty().lowercase()
+        val typeRaw = firstStr("type").orEmpty().lowercase()
+        val feedKey = firstStr("feed_key").orEmpty().lowercase()
+        val metaKind = metaObj?.let { cleanStr(it, "kind") ?: cleanStr(it, "type") }.orEmpty().lowercase()
+
+        val explicitStreamId = firstStr("live_stream_id", "stream_id", "live_id")
+            ?: liveObj?.let { cleanStr(it, "id") }
+        val rawIdStr = firstStr("id")
+
+        val isLive = typeRaw == "live" ||
+            postTypeRaw == "live" ||
+            itemType == "live" ||
+            source == "live" ||
+            metaKind == "live" ||
+            feedKey.startsWith("live:") ||
+            !explicitStreamId.isNullOrBlank() ||
+            liveObj != null
+
+        if (!isLive) {
+            return ParsedLiveFields(
+                isLive = false,
+                streamId = null,
+                status = null,
+                viewerCount = 0,
+                thumbnailUrl = null,
+                recordingUrl = null,
+                title = null
+            )
+        }
+
+        val resolvedStreamId = explicitStreamId
+            ?: rawIdStr
+            ?: postId.takeIf { it > 0L }?.toString()
+
+        val rawStatus = firstStr("live_status", "stream_status", "status")?.lowercase()
+        val endedAt = firstStr("ended_at", "ended_at_ms")
+        val hasExplicitIsLiveBool = candidates.any { c -> c.has("is_live") && !c.isNull("is_live") }
+        val isLiveBoolTrue = candidates.any { c ->
+            c.has("is_live") && !c.isNull("is_live") && (c.optBoolean("is_live", false) || c.optInt("is_live", 0) == 1)
+        }
+
+        val normalizedStatus = when {
+            rawStatus == "live" || rawStatus == "active" || rawStatus == "broadcasting" -> "live"
+            rawStatus == "ended" || rawStatus == "stopped" || rawStatus == "offline" || rawStatus == "completed" -> "ended"
+            !endedAt.isNullOrBlank() -> "ended"
+            hasExplicitIsLiveBool -> if (isLiveBoolTrue) "live" else "ended"
+            else -> "ended"
+        }
+
+        var viewerCount = 0
+        for (c in candidates) {
+            for (k in listOf("viewer_count", "viewers_count", "live_viewer_count", "active_viewers_count")) {
+                if (c.has(k) && !c.isNull(k)) {
+                    val v = c.optInt(k, -1)
+                    if (v >= 0) {
+                        viewerCount = v
+                        break
+                    }
+                }
+            }
+            if (viewerCount > 0) break
+        }
+
+        val thumbnailCandidate = listOfNotNull(
+            firstStr("live_thumbnail_url", "thumbnail_url", "thumbnail", "cover_url", "poster_url", "thumb_url"),
+            mediaUrl?.takeIf { isImageUrl(it) }
+        ).firstOrNull { isValidMediaUrl(it) && !isValidVideoUrl(it) }
+
+        val recordingCandidate = listOfNotNull(
+            firstStr("recording_url", "playback_url", "hls_url", "live_recording_url", "video_url", "video"),
+            mediaUrl?.takeIf { isValidVideoUrl(it) }
+        ).firstOrNull { isValidVideoUrl(it) || (it.startsWith("https://") && !isImageUrl(it)) }
+
+        val title = firstStr("live_title", "title")
+
+        return ParsedLiveFields(
+            isLive = true,
+            streamId = resolvedStreamId,
+            status = normalizedStatus,
+            viewerCount = viewerCount.coerceAtLeast(0),
+            thumbnailUrl = thumbnailCandidate,
+            recordingUrl = recordingCandidate,
+            title = title
+        )
+    }
+
     internal fun parseFeedItemToPost(rawObj: JSONObject, viewerId: Long? = null): Post? {
         if (rawObj.optInt("is_deleted", 0) == 1) return null
 
@@ -783,7 +952,7 @@ object PostsApiService {
         val obj = dataObj ?: rawObj
         if (obj.optInt("is_deleted", 0) == 1) return null
 
-        val id = obj.optLong("id", rawObj.optLong("id", obj.optLong("post_id", rawObj.optLong("post_id", System.currentTimeMillis()))))
+        val id = resolveStablePostId(obj, rawObj)
         val userId = obj.optLong("user_id", rawObj.optLong("user_id", obj.optLong("owner_id", rawObj.optLong("owner_id", 1L))))
         val authorObj = obj.optJSONObject("author") ?: obj.optJSONObject("user")
             ?: rawObj.optJSONObject("author") ?: rawObj.optJSONObject("user")
@@ -927,11 +1096,15 @@ object PostsApiService {
             ?: metaObj?.optString("type", "")?.takeIf { it.isNotBlank() }
             ?: ""
 
+        // Live stream detection (type: "live" from /api/feeds and /api/posts/by-user)
+        val liveFields = extractLivePostFields(obj, rawObj, metaObj, id, mediaUrl)
+        val isLivePost = liveFields.isLive
+
         // Strict source classification: posts must NEVER be classified as events, products, or songs
         val isSourcePost = source == "post" || itemType == "post" || feedKey.startsWith("post:") || feedKey.startsWith("ad_post:")
 
         // 1. EVENT DETECTION: only true if item is genuinely an event from feeds.ts
-        val isEvent = !isSourcePost && (
+        val isEvent = !isLivePost && !isSourcePost && (
             source == "event" || itemType == "event" || postTypeRaw == "event" ||
             feedKey.startsWith("event:") || metaKind == "event" ||
             (!obj.isNull("event_id") && obj.optLong("event_id", 0L) > 0)
@@ -981,7 +1154,7 @@ object PostsApiService {
             source == "event_share" || itemType == "event_share" || feedKey.startsWith("event_share:") ||
             source == "song_share" || itemType == "song_share" || feedKey.startsWith("song_share:") ||
             source == "story_share" || itemType == "story_share" || feedKey.startsWith("story_share:")
-        val isProduct = !isSourcePost && !isEvent && !isRegularShareRow && (
+        val isProduct = !isLivePost && !isSourcePost && !isEvent && !isRegularShareRow && (
             source == "product" || itemType == "product" || postTypeRaw == "product" || postTypeRaw == "marketplace" ||
             feedKey.startsWith("product:") || metaKind == "product" ||
             (!obj.isNull("product_id2") && obj.optLong("product_id2", 0L) > 0) ||
@@ -1421,6 +1594,7 @@ object PostsApiService {
         }
 
         val finalPostType = when {
+            isLivePost -> "live"
             isProductShare -> "product_share"
             isEventShare -> "event_share"
             isSongShare -> "song_share"
@@ -1435,8 +1609,22 @@ object PostsApiService {
             isVideo -> "video"
             else -> "post"
         }
-        val finalVideoUrl = videoUrlRaw ?: if (isVideo && isVideoExt) mediaUrl else null
-        val finalMediaType = if (isVideo) "video" else if (mediaTypeRaw != null && mediaTypeRaw != "video") mediaTypeRaw else if (resolvedMediaUrls.isNotEmpty()) "image" else null
+        val finalVideoUrl = if (isLivePost) {
+            liveFields.recordingUrl ?: videoUrlRaw
+        } else {
+            videoUrlRaw ?: if (isVideo && isVideoExt) mediaUrl else null
+        }
+        val finalMediaType = if (isLivePost || isVideo) "video" else if (mediaTypeRaw != null && mediaTypeRaw != "video") mediaTypeRaw else if (resolvedMediaUrls.isNotEmpty()) "image" else null
+        val finalMediaUrl = if (isLivePost) {
+            mediaUrl ?: liveFields.thumbnailUrl ?: feedUrl ?: fullUrl
+        } else {
+            mediaUrl ?: feedUrl ?: fullUrl
+        }
+        val finalContent = if (isLivePost && content.isBlank()) {
+            liveFields.title.orEmpty()
+        } else {
+            content
+        }
         val rawMyReaction = listOf(
             if (obj.has("my_reaction") && !obj.isNull("my_reaction")) obj.optString("my_reaction") else null,
             if (obj.has("myReaction") && !obj.isNull("myReaction")) obj.optString("myReaction") else null,
@@ -1493,8 +1681,8 @@ object PostsApiService {
         return Post(
             id = id,
             author = author,
-            content = content,
-            mediaUrl = mediaUrl ?: feedUrl ?: fullUrl,
+            content = finalContent,
+            mediaUrl = finalMediaUrl,
             mediaUrls = resolvedMediaUrls,
             mediaTypes = mediaTypes,
             mediaMeta = resolvedMediaMeta,
@@ -1508,7 +1696,7 @@ object PostsApiService {
             reactions = reactionsList,
             feeling = parsedFeeling,
             location = parsedLocation,
-            backgroundStyle = backgroundStyle,
+            backgroundStyle = if (isLivePost) null else backgroundStyle,
             groupId = groupId,
             groupName = groupName,
             groupImageUrl = groupImage,
@@ -1533,7 +1721,11 @@ object PostsApiService {
             videoUrl = finalVideoUrl,
             mediaType = finalMediaType,
             createdAt = rawDate,
-            userId = userId
+            userId = userId,
+            liveStreamId = liveFields.streamId,
+            liveStatus = liveFields.status,
+            liveViewerCount = liveFields.viewerCount,
+            liveThumbnailUrl = liveFields.thumbnailUrl
         )
     }
 
@@ -1544,7 +1736,7 @@ object PostsApiService {
         val obj = dataObj ?: rawObj
         if (obj.optInt("is_deleted", 0) == 1) return null
 
-        val id = obj.optLong("id", rawObj.optLong("id", System.currentTimeMillis()))
+        val id = resolveStablePostId(obj, rawObj)
         val userId = obj.optLong("user_id", rawObj.optLong("user_id", obj.optLong("owner_id", rawObj.optLong("owner_id", 0L))))
         val authorObj = obj.optJSONObject("author") ?: obj.optJSONObject("user")
             ?: rawObj.optJSONObject("author") ?: rawObj.optJSONObject("user")
@@ -1699,8 +1891,13 @@ object PostsApiService {
             listOfNotNull(fullUrl, feedUrl, thumbUrl).filter { isValidMediaUrl(it) }
         }
 
-        val finalVideoUrl = videoUrlRaw ?: if (isVideo && isVideoExt) mediaUrl else null
-        val finalMediaType = if (isVideo) "video" else if (mediaTypeRaw != null && mediaTypeRaw != "video") mediaTypeRaw else if (resolvedMediaUrls.isNotEmpty()) "image" else null
+        val liveFields = extractLivePostFields(obj, rawObj, metaObj, id, mediaUrl)
+        val finalVideoUrl = if (liveFields.isLive) {
+            liveFields.recordingUrl ?: videoUrlRaw
+        } else {
+            videoUrlRaw ?: if (isVideo && isVideoExt) mediaUrl else null
+        }
+        val finalMediaType = if (liveFields.isLive || isVideo) "video" else if (mediaTypeRaw != null && mediaTypeRaw != "video") mediaTypeRaw else if (resolvedMediaUrls.isNotEmpty()) "image" else null
 
         val parsedFeeling = extractFeeling(obj, rawObj, metaObj)
         val parsedLocation = obj.optString("location").takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
@@ -1780,8 +1977,8 @@ object PostsApiService {
         return Post(
             id = id,
             author = author,
-            content = content,
-            mediaUrl = mediaUrl ?: feedUrl ?: fullUrl,
+            content = if (liveFields.isLive && content.isBlank()) liveFields.title.orEmpty() else content,
+            mediaUrl = if (liveFields.isLive) (mediaUrl ?: liveFields.thumbnailUrl ?: feedUrl ?: fullUrl) else (mediaUrl ?: feedUrl ?: fullUrl),
             mediaUrls = resolvedMediaUrls,
             mediaTypes = mediaTypes,
             mediaMeta = resolvedMediaMeta,
@@ -1795,7 +1992,7 @@ object PostsApiService {
             reactions = parsedReactions,
             feeling = parsedFeeling,
             location = resolvedLocation,
-            backgroundStyle = backgroundStyle,
+            backgroundStyle = if (liveFields.isLive) null else backgroundStyle,
             groupId = groupId,
             jobTitle = parsedJobTitle,
             company = parsedCompany,
@@ -1803,12 +2000,16 @@ object PostsApiService {
             salary = parsedSalary,
             applicationType = parsedApplicationType,
             applicationValue = parsedApplicationValue,
-            postType = if (isVideo) "video" else "post",
+            postType = if (liveFields.isLive) "live" else if (isVideo) "video" else "post",
             linkPreview = parsedLinkPreview,
             videoUrl = finalVideoUrl,
             mediaType = finalMediaType,
             createdAt = rawDate,
-            userId = userId
+            userId = userId,
+            liveStreamId = liveFields.streamId,
+            liveStatus = liveFields.status,
+            liveViewerCount = liveFields.viewerCount,
+            liveThumbnailUrl = liveFields.thumbnailUrl
         )
     }
 

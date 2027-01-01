@@ -239,16 +239,43 @@ data class Post(
     val userId: Long = author.id,
     val taggedUsers: List<Long> = emptyList(),
     val sponsoredMeta: SponsoredMeta? = null,
-    val isPushed: Boolean = false
+    val isPushed: Boolean = false,
+    val liveStreamId: String? = null,
+    val liveStatus: String? = null,
+    val liveViewerCount: Int = 0,
+    val liveThumbnailUrl: String? = null
 ) {
+    val isLivePost: Boolean
+        get() = postType.equals("live", ignoreCase = true) || !liveStreamId.isNullOrBlank()
+
+    val isActiveLive: Boolean
+        get() = isLivePost && (
+            liveStatus.equals("live", ignoreCase = true) ||
+                liveStatus.equals("active", ignoreCase = true) ||
+                liveStatus.equals("broadcasting", ignoreCase = true)
+            )
+
+    val isLiveReplay: Boolean
+        get() {
+            if (!isLivePost || isActiveLive) return false
+            val explicitVideo = videoUrl?.takeIf { it.isNotBlank() && !isImageUrl(it) }
+            if (explicitVideo != null) return true
+            val candidate = getDefaultPlayableVideoUrl()
+            return candidate.isNotBlank() && isVideoUrl(candidate)
+        }
+
     /**
      * Priority:
+     * 0. liveThumbnailUrl (for live stream posts)
      * 1. media_meta[0].thumb (or .thumbnail_url)
      * 2. If no thumb in meta -> media_meta[0].feed (720p) as poster
      * 3. media_urls[3] (thumbnail slot)
      * 4. media_url / video_url (720p)
      */
     fun getPosterUrl(): String {
+        if (isLivePost) {
+            liveThumbnailUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        }
         val meta = mediaMeta.firstOrNull()
         meta?.thumb?.takeIf { it.isNotBlank() }?.let { return it }
         meta?.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { return it }
@@ -273,6 +300,9 @@ data class Post(
     fun getImageOnlyPosterUrl(): String {
         val meta = mediaMeta.firstOrNull()
         val candidates = mutableListOf<String>()
+        if (isLivePost) {
+            liveThumbnailUrl?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+        }
         meta?.thumb?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
         meta?.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
         if (mediaUrls.size > 3 && mediaUrls[3].isNotBlank() && (mediaTypes.getOrNull(3) == "image" || isImageUrl(mediaUrls[3]))) {
@@ -394,6 +424,13 @@ data class Post(
                 lower.contains("/videos/") || lower.contains("/video/") ||
                 lower.contains("1080p") || lower.contains("720p") || lower.contains("original")
     }
+}
+
+fun List<Post>.prioritizeActiveLivePosts(): List<Post> {
+    if (none { it.isActiveLive }) return this
+    val live = filter { it.isActiveLive }
+    val rest = filterNot { it.isActiveLive }
+    return live + rest
 }
 
 data class SponsoredFeedAd(

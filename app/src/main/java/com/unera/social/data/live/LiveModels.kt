@@ -16,6 +16,13 @@ enum class LiveRole(val wireValue: String) {
     }
 }
 
+enum class LiveModAction(val wireValue: String) {
+    KICK("kick"),
+    BLOCK("block"),
+    PROMOTE_MOD("promote_mod"),
+    DEMOTE_MOD("demote_mod")
+}
+
 enum class LiveReactionType(
     val wireKey: String,
     val emoji: String,
@@ -59,9 +66,10 @@ data class LiveStreamSession(
     val status: LiveStreamStatus = LiveStreamStatus.PREPARING,
     val viewerCount: Int = 0,
     val startedAtEpochMs: Long = 0L,
+    val endedAtEpochMs: Long? = null,
     val playbackUrl: String? = null,
-    val ingestUrl: String? = null,
-    val r2RecordingEnabled: Boolean = false,
+    val thumbnailUrl: String? = null,
+    val r2RecordingEnabled: Boolean = true,
     val r2RecordingStatus: String? = null,
     val reactionCounts: Map<LiveReactionType, Long> = emptyMap(),
     val walletEnabled: Boolean = false,
@@ -69,6 +77,9 @@ data class LiveStreamSession(
 ) {
     val totalReactions: Long
         get() = reactionCounts.values.sum()
+
+    val isReplay: Boolean
+        get() = status == LiveStreamStatus.ENDED
 }
 
 @Immutable
@@ -83,7 +94,19 @@ data class LiveComment(
     val isVerified: Boolean = false,
     val role: LiveRole = LiveRole.VIEWER,
     val createdAtMs: Long,
-    val isPinned: Boolean = false
+    val isPinned: Boolean = false,
+    val isFollowNotice: Boolean = false
+)
+
+@Immutable
+data class LiveSignalEvent(
+    val id: Long,
+    val streamId: String,
+    val fromUserId: Long,
+    val toUserId: Long,
+    val type: String, // "join", "offer", "answer", "ice", "leave"
+    val payloadJson: String,
+    val createdAtMs: Long = 0L
 )
 
 @Immutable
@@ -143,14 +166,22 @@ data class LiveUiState(
     val isFrontCamera: Boolean = true,
     val isSendingComment: Boolean = false,
     val isFollowRequestInFlight: Boolean = false,
+    val isStreamConnectedViaWebRtc: Boolean = false,
     val backendNotice: String? = null,
     val errorMessage: String? = null,
+    val kickedOrBlockedMessage: String? = null,
     val shareConfirmationVisible: Boolean = false,
     val showChatSheet: Boolean = false,
     val showGiftSheet: Boolean = false,
     val showModerationSheet: Boolean = false,
+    val showTitleEditDialog: Boolean = false,
     val blockedUserIds: Set<Long> = emptySet(),
-    val lastRecordingMessage: String? = null
+    val lastRecordingMessage: String? = null,
+    // Discovery lists from GET /api/live/streams
+    val activeStreams: List<LiveStreamSession> = emptyList(),
+    val savedReplays: List<LiveStreamSession> = emptyList(),
+    val isDiscoveryLoading: Boolean = false,
+    val discoveryError: String? = null
 )
 
 /**

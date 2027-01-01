@@ -11602,6 +11602,118 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun markLiveStreamEnded(streamId: String, playbackUrl: String? = null) {
+        if (streamId.isBlank()) return
+        val cleanPlayback = playbackUrl?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+        fun Post.applyEnded(): Post {
+            if (!isLivePost || liveStreamId != streamId) return this
+            return copy(
+                liveStatus = "ended",
+                liveViewerCount = 0,
+                videoUrl = cleanPlayback ?: videoUrl
+            )
+        }
+        _uiState.update { s ->
+            s.copy(
+                posts = s.posts.map { it.applyEnded() },
+                videoPosts = s.videoPosts.map { it.applyEnded() },
+                savedPosts = s.savedPosts.map { it.applyEnded() },
+                hashtagPosts = s.hashtagPosts.map { it.applyEnded() },
+                userProfilePosts = s.userProfilePosts.mapValues { (_, list) -> list.map { it.applyEnded() } }
+            )
+        }
+    }
+
+    fun syncActiveLivePostsFromServer(authToken: String?) {
+        val state = _uiState.value
+        val hasAnyLivePost = state.posts.any { it.isLivePost } ||
+            state.userProfilePosts.values.any { list -> list.any { it.isLivePost } }
+        if (!hasAnyLivePost) return
+
+        val viewerId = state.currentUser.id.takeIf { it > 0L } ?: 0L
+        viewModelScope.launch {
+            val activeRes = com.unera.social.data.live.LiveStreamApiService.listStreams(
+                status = null,
+                limit = 50,
+                userId = viewerId,
+                authToken = authToken
+            )
+            if (activeRes !is com.unera.social.data.live.LiveApiResult.Success) return@launch
+            val activeById = activeRes.data.associateBy { it.id }
+
+            val needsReplayLookup = _uiState.value.let { s ->
+                (s.posts + s.userProfilePosts.values.flatten()).any { post ->
+                    val sid = post.liveStreamId
+                    post.isLivePost && !sid.isNullOrBlank() && sid !in activeById && !post.isLiveReplay
+                }
+            }
+            val endedById = if (needsReplayLookup) {
+                val endedRes = com.unera.social.data.live.LiveStreamApiService.listStreams(
+                    status = "ended",
+                    limit = 50,
+                    userId = viewerId,
+                    authToken = authToken
+                )
+                (endedRes as? com.unera.social.data.live.LiveApiResult.Success)
+                    ?.data
+                    ?.associateBy { it.id }
+                    .orEmpty()
+            } else {
+                emptyMap()
+            }
+
+            fun Post.reconcileLive(): Post {
+                val sid = liveStreamId?.takeIf { it.isNotBlank() } ?: return this
+                if (!isLivePost) return this
+                val active = activeById[sid]
+                if (active != null && active.status == com.unera.social.data.live.LiveStreamStatus.LIVE) {
+                    val nextThumb = active.thumbnailUrl?.takeIf { it.isNotBlank() } ?: liveThumbnailUrl
+                    return if (
+                        liveStatus == "live" &&
+                        liveViewerCount == active.viewerCount &&
+                        liveThumbnailUrl == nextThumb
+                    ) {
+                        this
+                    } else {
+                        copy(
+                            liveStatus = "live",
+                            liveViewerCount = active.viewerCount,
+                            liveThumbnailUrl = nextThumb
+                        )
+                    }
+                }
+                val ended = endedById[sid]
+                val nextVideoUrl = ended?.playbackUrl?.takeIf { it.isNotBlank() } ?: videoUrl
+                val nextThumb = ended?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: liveThumbnailUrl
+                return if (
+                    liveStatus == "ended" &&
+                    liveViewerCount == 0 &&
+                    videoUrl == nextVideoUrl &&
+                    liveThumbnailUrl == nextThumb
+                ) {
+                    this
+                } else {
+                    copy(
+                        liveStatus = "ended",
+                        liveViewerCount = 0,
+                        videoUrl = nextVideoUrl,
+                        liveThumbnailUrl = nextThumb
+                    )
+                }
+            }
+
+            _uiState.update { s ->
+                s.copy(
+                    posts = s.posts.map { it.reconcileLive() },
+                    videoPosts = s.videoPosts.map { it.reconcileLive() },
+                    savedPosts = s.savedPosts.map { it.reconcileLive() },
+                    hashtagPosts = s.hashtagPosts.map { it.reconcileLive() },
+                    userProfilePosts = s.userProfilePosts.mapValues { (_, list) -> list.map { it.reconcileLive() } }
+                )
+            }
+        }
+    }
+
     override fun onCleared() {
         if (_uiState.value.activeCall != null) {
             webRtcManager.endCall(sendHangup = true)

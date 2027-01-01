@@ -307,11 +307,59 @@ fun FeatheredApp(
     }
     var lastRequestedCallPermId by remember { mutableStateOf<String?>(null) }
     val liveSessionCoordinator = remember(context) {
-        com.unera.social.data.live.LiveSessionCoordinator(context.applicationContext)
+        com.unera.social.data.live.LiveSessionCoordinator(
+            appContext = context.applicationContext,
+            onStreamEnded = { streamId, playbackUrl ->
+                viewModel.markLiveStreamEnded(streamId, playbackUrl)
+                val token = com.unera.social.data.UserSessionManager.getAuthToken(context)
+                viewModel.syncActiveLivePostsFromServer(token)
+            }
+        )
     }
     DisposableEffect(liveSessionCoordinator) {
         onDispose {
             liveSessionCoordinator.dismissSetupAndClose()
+        }
+    }
+
+    val handleOpenVideoPost: (Post) -> Unit = { post ->
+        val streamId = post.liveStreamId?.takeIf { it.isNotBlank() }
+        when {
+            post.isActiveLive && streamId != null -> {
+                if (uiState.isGuest || !uiState.isLoggedIn) {
+                    viewModel.openAuth("login")
+                } else {
+                    val token = com.unera.social.data.UserSessionManager.getAuthToken(context)
+                    liveSessionCoordinator.joinStream(streamId, uiState.currentUser, token)
+                }
+            }
+            post.isLivePost && !post.isLiveReplay -> {
+                Toast.makeText(
+                    context,
+                    "This live stream has ended. Replay will be available once saved.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            else -> viewModel.openVideoReel(post)
+        }
+    }
+
+    val hasActiveLiveInVisibleFeed = remember(uiState.posts, uiState.userProfilePosts) {
+        uiState.posts.any { it.isActiveLive } ||
+            uiState.userProfilePosts.values.any { list -> list.any { it.isActiveLive } }
+    }
+    val hasAnyLiveInState = remember(uiState.posts, uiState.userProfilePosts) {
+        uiState.posts.any { it.isLivePost } ||
+            uiState.userProfilePosts.values.any { list -> list.any { it.isLivePost } }
+    }
+    LaunchedEffect(uiState.currentScreen, hasAnyLiveInState, hasActiveLiveInVisibleFeed) {
+        val isOnLiveSurface = uiState.currentScreen == Screen.FEED || uiState.currentScreen == Screen.PROFILE
+        if (!isOnLiveSurface || !hasAnyLiveInState) return@LaunchedEffect
+        val token = com.unera.social.data.UserSessionManager.getAuthToken(context)
+        viewModel.syncActiveLivePostsFromServer(token)
+        while (hasActiveLiveInVisibleFeed) {
+            kotlinx.coroutines.delay(20_000L)
+            viewModel.syncActiveLivePostsFromServer(token)
         }
     }
 
@@ -747,7 +795,7 @@ fun FeatheredApp(
                         onJoinGroup = { viewModel.joinGroup(it) },
                         onOpenVideos = { post ->
                             if (post != null) {
-                                viewModel.openVideoReel(post)
+                                handleOpenVideoPost(post)
                             } else {
                                 viewModel.setScreen(Screen.REELS)
                             }
@@ -1011,7 +1059,7 @@ fun FeatheredApp(
                         onReportPost = { id, reason -> viewModel.reportPost(id, reason) },
                         onPushMore = { viewModel.pushMore(it) },
                         pushedPosts = uiState.pushedPosts,
-                        onOpenVideo = { post -> viewModel.openVideoReel(post) },
+                        onOpenVideo = handleOpenVideoPost,
                         initialTab = uiState.selectedUserProfileTab,
                         onBack = if (activeUser.id != uiState.currentUser.id || uiState.canNavigateBack) {
                             { viewModel.navigateBack() }
@@ -1122,7 +1170,7 @@ fun FeatheredApp(
                             )
                             viewModel.playTrack(track)
                         },
-                        onOpenVideo = { post -> viewModel.openVideoReel(post) },
+                        onOpenVideo = handleOpenVideoPost,
                         onDeletePost = { viewModel.deletePost(it) },
                         onEditPost = { id, text -> viewModel.editPost(id, text) },
                         onHidePost = { viewModel.hidePost(it) },
@@ -1175,7 +1223,7 @@ fun FeatheredApp(
                             )
                             viewModel.playTrack(track)
                         },
-                        onOpenVideo = { post -> viewModel.openVideoReel(post) },
+                        onOpenVideo = handleOpenVideoPost,
                         onDeletePost = { viewModel.deletePost(it) },
                         onEditPost = { id, text -> viewModel.editPost(id, text) },
                         onHidePost = { viewModel.hidePost(it) },
@@ -1423,7 +1471,7 @@ fun FeatheredApp(
                             )
                             viewModel.playTrack(track)
                         },
-                        onOpenVideoPost = { videoPost -> viewModel.openVideoReel(videoPost) },
+                        onOpenVideoPost = handleOpenVideoPost,
                         onStoryClick = { story -> viewModel.setSelectedStory(story) },
                         onDeletePost = { viewModel.deletePost(it) },
                         onEditPost = { id, text -> viewModel.editPost(id, text) },
@@ -1564,7 +1612,7 @@ fun FeatheredApp(
                     },
                     onOpenVideoPost = { videoPost ->
                         viewModel.setShowSearchDialog(false)
-                        viewModel.openVideoReel(videoPost)
+                        handleOpenVideoPost(videoPost)
                     },
                     onStoryClick = { story ->
                         viewModel.setShowSearchDialog(false)

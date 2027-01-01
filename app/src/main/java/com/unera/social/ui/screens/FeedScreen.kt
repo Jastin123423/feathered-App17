@@ -82,7 +82,7 @@ private fun isMarketPointLocationLabel(raw: String?): Boolean {
 }
 
 private fun Post.isImageOrVideoPost(): Boolean {
-    val hasVideo = postType == "video" || postType == "reel" || mediaType == "video" ||
+    val hasVideo = isLivePost || postType == "video" || postType == "reel" || mediaType == "video" ||
         PostsApiService.isValidVideoUrl(videoUrl) ||
         (mediaUrls.size == 1 && PostsApiService.isValidVideoUrl(mediaUrls[0])) ||
         (mediaType == "video" && PostsApiService.isValidVideoUrl(mediaUrl)) ||
@@ -143,7 +143,7 @@ fun FeedVideoPostThumbnail(
     val context = LocalContext.current
 
     // Strict 0 KB video guarantee: ONLY load an actual image poster, NEVER decode or fetch video bytes in feed!
-    val imagePosterUrl = remember(post.id, post.mediaUrl, post.mediaMeta, post.mediaUrls) {
+    val imagePosterUrl = remember(post.id, post.mediaUrl, post.mediaMeta, post.mediaUrls, post.liveThumbnailUrl) {
         post.getImageOnlyPosterUrl()
     }
 
@@ -156,6 +156,8 @@ fun FeedVideoPostThumbnail(
 
     var dynamicRatio by remember(post.id) { mutableStateOf(metaRatio) }
     val effectiveRatio = dynamicRatio ?: metaRatio
+    val isActiveLive = post.isActiveLive
+    val isLiveReplay = post.isLiveReplay
 
     Box(
         modifier = modifier
@@ -173,6 +175,17 @@ fun FeedVideoPostThumbnail(
                 )
             )
             .clipToBounds()
+            .then(
+                if (post.isLivePost) {
+                    Modifier.scrollSafeClickable(
+                        onClickLabel = if (isActiveLive) "Join live stream" else "Play video",
+                        showIndication = false,
+                        onClick = onClick
+                    )
+                } else {
+                    Modifier
+                }
+            )
             .testTag("video_post_thumbnail_${post.id}"),
         contentAlignment = Alignment.Center
     ) {
@@ -198,7 +211,7 @@ fun FeedVideoPostThumbnail(
             }
             AsyncImage(
                 model = imageRequest,
-                contentDescription = post.content.ifBlank { "Video thumbnail" },
+                contentDescription = post.content.ifBlank { if (isActiveLive) "Live stream thumbnail" else "Video thumbnail" },
                 contentScale = ContentScale.Crop,
                 onSuccess = { successState ->
                     val drawable = successState.result.drawable
@@ -212,14 +225,92 @@ fun FeedVideoPostThumbnail(
             )
         }
 
-        // Only an intentional tap on the Play control opens the full-screen video player
+        if (isActiveLive) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFFE53935))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("live_badge_${post.id}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                    )
+                    Text(
+                        text = "LIVE",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
+                    )
+                }
+                if (post.liveViewerCount > 0) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .testTag("live_viewer_count_${post.id}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Visibility,
+                            contentDescription = "Live viewers",
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = formatCount(post.liveViewerCount),
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        } else if (isLiveReplay) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(12.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.68f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("live_replay_badge_${post.id}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "REPLAY",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp
+                )
+            }
+        }
+
+        // Only an intentional tap on the Play control (or live thumbnail) opens the viewer
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
                 .size(76.dp)
                 .clip(CircleShape)
                 .scrollSafeClickable(
-                    onClickLabel = "Play video",
+                    onClickLabel = if (isActiveLive) "Join live stream" else "Play video",
                     showIndication = false,
                     onClick = onClick
                 )
@@ -227,7 +318,7 @@ fun FeedVideoPostThumbnail(
             contentAlignment = Alignment.Center
         ) {
             SongCardPlayButton(
-                contentDescription = "Play Video"
+                contentDescription = if (isActiveLive) "Join Live Stream" else "Play Video"
             )
         }
     }
@@ -2736,7 +2827,7 @@ fun WebPostCard(
                         (post.song != null && cleanContent.contains(post.song.title, ignoreCase = true))
 
                 val isStoryPost = post.story != null || post.postType == "story" || post.postType == "story_share"
-                val hasMedia = mediaList.isNotEmpty() || !post.mediaUrl.isNullOrBlank() || post.videoUrl != null || post.product != null
+                val hasMedia = post.isLivePost || mediaList.isNotEmpty() || !post.mediaUrl.isNullOrBlank() || post.videoUrl != null || post.product != null
                 val hasBackground = !hasMedia &&
                         !post.backgroundStyle.isNullOrBlank() &&
                         !post.backgroundStyle.equals("none", ignoreCase = true) &&
@@ -2856,7 +2947,7 @@ fun WebPostCard(
                 }
 
                 // Attached Video or Regular Media Grid (1, 2, 3, 4, 5, 6+ images)
-                val isPostVideo = post.postType == "video" || post.postType == "reel" ||
+                val isPostVideo = post.isLivePost || post.postType == "video" || post.postType == "reel" ||
                         post.mediaType == "video" ||
                         PostsApiService.isValidVideoUrl(post.videoUrl) ||
                         (mediaList.size == 1 && PostsApiService.isValidVideoUrl(mediaList[0])) ||

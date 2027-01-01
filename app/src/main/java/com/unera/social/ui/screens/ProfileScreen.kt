@@ -180,7 +180,7 @@ fun ProfileScreen(
     val navController = LocalSmartNavigationController.current
 
     val userPosts = remember(allPosts, user.id) {
-        allPosts.filter { it.author.id == user.id }
+        allPosts.filter { it.author.id == user.id }.prioritizeActiveLivePosts()
     }
     val userPhotos = remember(userPosts) {
         userPosts.filter { !it.mediaUrl.isNullOrBlank() }
@@ -240,7 +240,7 @@ fun ProfileScreen(
     }
     val userVideoPosts = remember(userPosts, userReels) {
         val fromPosts = userPosts.filter { post ->
-            post.postType == "video" || post.postType == "reel" ||
+            post.isLivePost || post.postType == "video" || post.postType == "reel" ||
             post.mediaType == "video" ||
             !post.videoUrl.isNullOrBlank() ||
             (post.mediaUrl?.let { PostsApiService.isValidVideoUrl(it) } == true)
@@ -262,7 +262,7 @@ fun ProfileScreen(
                 isSaved = reel.isSaved
             )
         }.filter { reelPost -> fromPosts.none { it.id == reelPost.id } }
-        fromPosts + fromReels
+        (fromPosts + fromReels).prioritizeActiveLivePosts()
     }
     val availableTabs = remember {
         listOf("Posts", "Videos", "Music", "Market", "Photos", "About", "Followers")
