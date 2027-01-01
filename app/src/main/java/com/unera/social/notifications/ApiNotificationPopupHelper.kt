@@ -191,7 +191,7 @@ object ApiNotificationPopupHelper {
         val body = buildPopupBody(notif)
 
         val notification = NotificationCompat.Builder(appCtx, FcmTokenManager.NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
+            .apply { NotificationIconHelper.applyAppIcon(appCtx, this) }
             .setColor(0xFF1877F2.toInt())
             .setContentTitle(title)
             .setContentText(body)

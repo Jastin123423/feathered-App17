@@ -25,19 +25,24 @@ sealed class LiveApiResult<out T> {
 
 data class LiveSyncPayload(
     val viewerCount: Int,
+    val peakViewers: Int = 0,
+    val likesCount: Long = 0L,
     val status: LiveStreamStatus,
     val title: String?,
     val comments: List<LiveComment>,
     val deletedCommentIds: Set<String>,
     val reactionCounts: Map<LiveReactionType, Long>,
+    val reactionEvents: List<LiveReactionEvent> = emptyList(),
     val viewers: List<LiveViewerMember>,
     val signals: List<LiveSignalEvent>,
     val myRole: LiveRole?,
+    val isModerator: Boolean = false,
     val isKickedOrBlocked: Boolean,
     val moderationNotice: String?,
     val playbackUrl: String?,
     val r2RecordingStatus: String?,
     val lastCommentCursor: Long,
+    val lastReactionCursor: Long = 0L,
     val lastSignalCursor: Long
 )
 
@@ -123,7 +128,7 @@ object LiveStreamApiService {
                 403 -> "You are not allowed to perform this action in this live stream."
                 404 -> "Live stream was not found or has been removed."
                 405, 501 -> "Live streaming endpoint is unavailable."
-                429 -> "You are sending requests too quickly. Please slow down."
+                429 -> "Sending too fast — wait a moment and try again."
                 else -> "Request failed (HTTP $code)."
             }
         }
@@ -221,11 +226,15 @@ object LiveStreamApiService {
         userHandle: String,
         userAvatar: String?,
         userVerified: Boolean,
-        authToken: String?
+        authToken: String?,
+        thumbnailUrl: String? = null
     ): LiveApiResult<LiveStreamSession> = try {
         val payload = JSONObject().apply {
             put("title", title.trim())
             put("host_id", userId)
+            if (!thumbnailUrl.isNullOrBlank()) {
+                put("thumbnail_url", thumbnailUrl.trim())
+            }
         }
         val resp = execute(
             endpoint = "/api/live/streams",
@@ -382,16 +391,16 @@ object LiveStreamApiService {
     suspend fun syncStream(
         streamId: String,
         afterCommentId: Long = 0L,
+        afterReactionId: Long = 0L,
         afterSignalId: Long = 0L,
         userId: Long,
         authToken: String?
     ): LiveApiResult<LiveSyncPayload> = try {
         val encoded = URLEncoder.encode(streamId, "UTF-8")
-        val params = buildList {
-            if (afterCommentId > 0L) add("since_comment_id=$afterCommentId")
-            if (afterSignalId > 0L) add("since_signal_id=$afterSignalId")
-        }
-        val query = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
+        val safeCommentCursor = afterCommentId.coerceAtLeast(0L)
+        val safeReactionCursor = afterReactionId.coerceAtLeast(0L)
+        val safeSignalCursor = afterSignalId.coerceAtLeast(0L)
+        val query = "?afterCommentId=$safeCommentCursor&afterReactionId=$safeReactionCursor&afterSignalId=$safeSignalCursor"
         val resp = execute(
             endpoint = "/api/live/$encoded/sync$query",
             method = "GET",
@@ -408,17 +417,25 @@ object LiveStreamApiService {
                 "viewer_count",
                 root.optInt("viewers_count", streamObj?.optInt("viewer_count", 0) ?: 0)
             ).coerceAtLeast(0)
+            val peakViewers = root.optInt(
+                "peak_viewers",
+                streamObj?.optInt("peak_viewers", viewerCount) ?: viewerCount
+            ).coerceAtLeast(0)
+            val likesCount = maxOf(
+                parseLongField(root, "likes_count"),
+                streamObj?.let { parseLongField(it, "likes_count") } ?: 0L
+            )
 
             val rawStatus = (root.optString("status").ifBlank { streamObj?.optString("status") ?: "live" }).lowercase(Locale.US)
             val status = parseStatus(rawStatus)
 
             val comments = parseComments(root.optJSONArray("comments"), streamId)
             val deletedIds = parseDeletedCommentIds(root)
-            val reactions = parseReactionCounts(
-                root.optJSONObject("reactions")
-                    ?: root.optJSONObject("reaction_counts")
-                    ?: root.optJSONObject("reaction_totals")
-            )
+            val rawReactionsObj = root.optJSONObject("reactions")
+                ?: root.optJSONObject("reaction_counts")
+                ?: root.optJSONObject("reaction_totals")
+            val reactions = parseReactionCounts(rawReactionsObj)
+            val reactionEvents = parseReactionEvents(root.optJSONArray("reactions"))
             val viewers = parseViewers(
                 root.optJSONArray("active_viewers")
                     ?: root.optJSONArray("viewers")
@@ -430,7 +447,12 @@ object LiveStreamApiService {
             )
 
             val myRoleStr = firstNonBlank(root, "my_role", "role")
-            val myRole = myRoleStr?.let { LiveRole.fromString(it) }
+            val isModerator = root.optBoolean("is_moderator", false)
+            val myRole = when {
+                myRoleStr != null -> LiveRole.fromString(myRoleStr)
+                isModerator -> LiveRole.MODERATOR
+                else -> null
+            }
             val isKickedOrBlocked = root.optBoolean("kicked", false) ||
                 root.optBoolean("is_kicked", false) ||
                 root.optBoolean("blocked", false) ||
@@ -439,34 +461,43 @@ object LiveStreamApiService {
 
             val maxCommentCursor = maxOf(
                 afterCommentId,
-                root.optLong("comment_cursor", 0L),
-                root.optLong("last_comment_id", 0L),
+                parseLongField(root, "comment_cursor"),
+                parseLongField(root, "last_comment_id"),
                 comments.mapNotNull { it.id.toLongOrNull() }.maxOrNull() ?: 0L
+            )
+            val maxReactionCursor = maxOf(
+                afterReactionId,
+                parseLongField(root, "reaction_cursor")
             )
             val maxSignalCursor = maxOf(
                 afterSignalId,
-                root.optLong("signal_cursor", 0L),
-                root.optLong("last_signal_id", 0L),
+                parseLongField(root, "signal_cursor"),
+                parseLongField(root, "last_signal_id"),
                 signals.maxOfOrNull { it.id } ?: 0L
             )
 
             LiveApiResult.Success(
                 LiveSyncPayload(
                     viewerCount = viewerCount,
+                    peakViewers = peakViewers,
+                    likesCount = likesCount,
                     status = status,
                     title = firstNonBlank(root, "title") ?: streamObj?.let { firstNonBlank(it, "title") },
                     comments = comments,
                     deletedCommentIds = deletedIds,
                     reactionCounts = reactions,
+                    reactionEvents = reactionEvents,
                     viewers = viewers,
                     signals = signals,
                     myRole = myRole,
+                    isModerator = isModerator,
                     isKickedOrBlocked = isKickedOrBlocked,
                     moderationNotice = modNotice,
                     playbackUrl = firstNonBlank(root, "playback_url", "recording_url")
                         ?: streamObj?.let { firstNonBlank(it, "playback_url", "recording_url") },
                     r2RecordingStatus = firstNonBlank(root, "recording_status", "r2_recording_status"),
                     lastCommentCursor = maxCommentCursor,
+                    lastReactionCursor = maxReactionCursor,
                     lastSignalCursor = maxSignalCursor
                 )
             )
@@ -488,7 +519,10 @@ object LiveStreamApiService {
         val encoded = URLEncoder.encode(streamId, "UTF-8")
         val payload = JSONObject().apply {
             put("text", text.trim())
-            put("type", type)
+            if (type.isNotBlank() && !type.equals("comment", ignoreCase = true)) {
+                put("kind", type)
+                put("type", type)
+            }
         }
         val resp = execute(
             endpoint = "/api/live/$encoded/comment",
@@ -555,37 +589,47 @@ object LiveStreamApiService {
         userId: Long,
         authToken: String?
     ): LiveApiResult<Map<LiveReactionType, Long>> = try {
-        val totalCount = batch.values.sum().coerceIn(1L, LiveStreamController.MAX_REACTION_BURST)
-        val primaryType = batch.maxByOrNull { it.value }?.key ?: LiveReactionType.LOVE
-        val reactionsJson = JSONObject()
-        batch.forEach { (type, count) ->
-            if (count > 0L) reactionsJson.put(type.wireKey, count)
-        }
-        val payload = JSONObject().apply {
-            put("type", primaryType.wireKey)
-            put("reaction", primaryType.wireKey)
-            put("count", totalCount)
-            put("reactions", reactionsJson)
-        }
         val encoded = URLEncoder.encode(streamId, "UTF-8")
-        val resp = execute(
-            endpoint = "/api/live/$encoded/react",
-            method = "POST",
-            body = payload.toString(),
-            userId = userId,
-            authToken = authToken
-        )
-        if (resp.code !in 200..299) {
-            mapFailure(resp.code, resp.body)
+        val entries = batch.entries.filter { it.value > 0L }
+        if (entries.isEmpty()) {
+            LiveApiResult.Success(emptyMap())
         } else {
-            val root = if (resp.body.isNotBlank()) JSONObject(resp.body) else JSONObject()
-            LiveApiResult.Success(
-                parseReactionCounts(
-                    root.optJSONObject("reactions")
-                        ?: root.optJSONObject("reaction_counts")
-                        ?: root.optJSONObject("totals")
+            var lastFailure: LiveApiResult<Nothing>? = null
+            var lastCounts: Map<LiveReactionType, Long> = emptyMap()
+            for ((type, rawCount) in entries) {
+                val count = rawCount.coerceIn(1L, LiveStreamController.MAX_REACTION_BURST)
+                // Match web backend contract: { "emoji": "❤️", "count": 1..25 }
+                val payload = JSONObject().apply {
+                    put("emoji", type.emoji)
+                    put("count", count)
+                }
+                val resp = execute(
+                    endpoint = "/api/live/$encoded/react",
+                    method = "POST",
+                    body = payload.toString(),
+                    userId = userId,
+                    authToken = authToken
                 )
-            )
+                if (resp.code !in 200..299) {
+                    lastFailure = mapFailure(resp.code, resp.body)
+                    if (lastFailure is LiveApiResult.Forbidden && lastFailure.isKickedOrBlocked) {
+                        break
+                    }
+                } else if (resp.body.isNotBlank()) {
+                    val root = JSONObject(resp.body)
+                    val counts = parseReactionCounts(
+                        root.optJSONObject("reactions")
+                            ?: root.optJSONObject("reaction_counts")
+                            ?: root.optJSONObject("totals")
+                    )
+                    if (counts.isNotEmpty()) lastCounts = counts
+                }
+            }
+            if (lastFailure != null && lastCounts.isEmpty()) {
+                lastFailure
+            } else {
+                LiveApiResult.Success(lastCounts)
+            }
         }
     } catch (e: Exception) {
         LiveApiResult.Error(-1, e.message ?: "Failed to sync reactions.")
@@ -677,9 +721,15 @@ object LiveStreamApiService {
             broadcasterAvatar = firstNonBlank(obj, "host_avatar", "avatar_url", "profile_image_url") ?: fallbackAvatar,
             broadcasterVerified = obj.optBoolean("host_verified", obj.optBoolean("is_verified", fallbackVerified)),
             isFollowingBroadcaster = obj.optBoolean("is_following", false),
-            role = role,
+            role = when {
+                role == LiveRole.BROADCASTER -> LiveRole.BROADCASTER
+                obj.optBoolean("is_moderator", false) -> LiveRole.MODERATOR
+                else -> role
+            },
             status = status,
             viewerCount = obj.optInt("viewer_count", obj.optInt("viewers_count", 0)).coerceAtLeast(0),
+            peakViewers = obj.optInt("peak_viewers", obj.optInt("viewer_count", 0)).coerceAtLeast(0),
+            likesCount = parseLongField(obj, "likes_count"),
             startedAtEpochMs = parseEpochMs(obj, "started_at_ms", "started_at", "created_at") ?: System.currentTimeMillis(),
             endedAtEpochMs = parseEpochMs(obj, "ended_at_ms", "ended_at"),
             playbackUrl = firstNonBlank(obj, "recording_url", "playback_url", "hls_url", "video_url"),
@@ -717,24 +767,41 @@ object LiveStreamApiService {
     private fun parseSingleComment(obj: JSONObject, streamId: String): LiveComment? {
         val text = obj.optString("text", obj.optString("content", obj.optString("message"))).trim()
         if (text.isBlank()) return null
-        val id = obj.optString("id").ifBlank { obj.optString("comment_id") }.ifBlank {
-            "${obj.optLong("user_id")}_${parseEpochMs(obj, "created_at_ms", "created_at") ?: System.currentTimeMillis()}_${text.hashCode()}"
+        val rawId = when {
+            obj.has("id") && !obj.isNull("id") -> obj.opt("id")?.toString()?.trim().orEmpty()
+            obj.has("comment_id") && !obj.isNull("comment_id") -> obj.opt("comment_id")?.toString()?.trim().orEmpty()
+            else -> ""
+        }.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        val id = rawId ?: "${obj.optLong("user_id")}_${parseEpochMs(obj, "created_at_ms", "created_at") ?: System.currentTimeMillis()}_${text.hashCode()}"
+        val kind = firstNonBlank(obj, "kind", "type")?.lowercase(Locale.US) ?: "comment"
+        val role = when {
+            obj.optBoolean("is_host", false) -> LiveRole.BROADCASTER
+            obj.optBoolean("is_moderator", false) -> LiveRole.MODERATOR
+            else -> LiveRole.fromString(firstNonBlank(obj, "role"))
         }
-        val kind = obj.optString("type", obj.optString("kind", "comment")).lowercase(Locale.US)
         return LiveComment(
             id = id,
             streamId = obj.optString("stream_id", streamId),
             userId = obj.optLong("user_id", 0L),
-            displayName = firstNonBlank(obj, "display_name", "name", "username") ?: "Viewer",
-            handle = firstNonBlank(obj, "handle", "username") ?: "",
-            avatarUrl = firstNonBlank(obj, "avatar_url", "avatar", "profile_image_url"),
+            displayName = firstNonBlank(obj, "user_name", "display_name", "name", "user_username", "username") ?: "Viewer",
+            handle = firstNonBlank(obj, "user_username", "handle", "username") ?: "",
+            avatarUrl = firstNonBlank(obj, "user_avatar", "avatar_url", "avatar", "profile_image_url"),
             text = text,
-            isVerified = obj.optBoolean("is_verified", false),
-            role = LiveRole.fromString(firstNonBlank(obj, "role")),
+            isVerified = obj.optBoolean("user_verified", obj.optBoolean("is_verified", false)),
+            role = role,
             createdAtMs = parseEpochMs(obj, "created_at_ms", "created_at") ?: System.currentTimeMillis(),
             isPinned = obj.optBoolean("is_pinned", false),
             isFollowNotice = kind == "follow"
         )
+    }
+
+    private fun parseLongField(obj: JSONObject, key: String): Long {
+        if (!obj.has(key) || obj.isNull(key)) return 0L
+        return when (val raw = obj.opt(key)) {
+            is Number -> raw.toLong().coerceAtLeast(0L)
+            is String -> raw.trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            else -> 0L
+        }
     }
 
     private fun parseDeletedCommentIds(root: JSONObject): Set<String> {
@@ -769,6 +836,24 @@ object LiveStreamApiService {
         return map
     }
 
+    private fun parseReactionEvents(arr: JSONArray?): List<LiveReactionEvent> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<LiveReactionEvent>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val emoji = obj.optString("emoji").trim()
+            if (emoji.isBlank()) continue
+            out.add(
+                LiveReactionEvent(
+                    userId = obj.optLong("user_id", 0L),
+                    emoji = emoji,
+                    count = obj.optInt("count", 1).coerceIn(1, 25)
+                )
+            )
+        }
+        return out
+    }
+
     private fun parseViewers(arr: JSONArray?): List<LiveViewerMember> {
         if (arr == null) return emptyList()
         val out = ArrayList<LiveViewerMember>(arr.length())
@@ -776,14 +861,19 @@ object LiveStreamApiService {
             val obj = arr.optJSONObject(i) ?: continue
             val uid = obj.optLong("user_id", obj.optLong("id", 0L))
             if (uid <= 0L) continue
+            val role = when {
+                obj.optBoolean("is_host", false) -> LiveRole.BROADCASTER
+                obj.optBoolean("is_moderator", false) -> LiveRole.MODERATOR
+                else -> LiveRole.fromString(firstNonBlank(obj, "role"))
+            }
             out.add(
                 LiveViewerMember(
                     userId = uid,
-                    displayName = firstNonBlank(obj, "display_name", "name", "username") ?: "Viewer",
-                    handle = firstNonBlank(obj, "handle", "username") ?: "",
-                    avatarUrl = firstNonBlank(obj, "avatar_url", "avatar", "profile_image_url"),
+                    displayName = firstNonBlank(obj, "name", "display_name", "username") ?: "Viewer",
+                    handle = firstNonBlank(obj, "username", "handle") ?: "",
+                    avatarUrl = firstNonBlank(obj, "avatar", "avatar_url", "profile_image_url"),
                     isVerified = obj.optBoolean("is_verified", false),
-                    role = LiveRole.fromString(firstNonBlank(obj, "role"))
+                    role = role
                 )
             )
         }

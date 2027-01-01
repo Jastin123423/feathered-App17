@@ -144,7 +144,7 @@ object AppIconBadgeManager {
         }
 
         val notification = NotificationCompat.Builder(appCtx, BADGE_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
+            .apply { NotificationIconHelper.applyAppIcon(appCtx, this) }
             .setColor(0xFF1877F2.toInt())
             .setContentTitle(appCtx.getString(R.string.app_name))
             .setContentText(label)

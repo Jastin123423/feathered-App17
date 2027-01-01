@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PersonRemove
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -97,7 +98,10 @@ fun LiveChatBottomSheet(
     onSendComment: () -> Unit,
     onDeleteComment: (String) -> Unit,
     onBlockUser: (Long) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    hostId: Long = 0L,
+    isHost: Boolean = false,
+    onModerateUser: (Long, LiveModAction) -> Unit = { _, _ -> }
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
@@ -108,6 +112,12 @@ fun LiveChatBottomSheet(
             val layout = listState.layoutInfo
             val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
             layout.totalItemsCount == 0 || lastVisible >= layout.totalItemsCount - 2
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (comments.isNotEmpty()) {
+            listState.scrollToItem(comments.lastIndex)
         }
     }
 
@@ -196,11 +206,27 @@ fun LiveChatBottomSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(comments, key = { it.id }) { comment ->
+                            val isTargetHost = comment.role == LiveRole.BROADCASTER ||
+                                (hostId > 0L && comment.userId == hostId)
+                            val canActOnUser = canModerate &&
+                                comment.userId > 0L &&
+                                comment.userId != currentUserId &&
+                                !isTargetHost
+                            val isTargetMod = comment.role == LiveRole.MODERATOR
                             LiveChatRow(
                                 comment = comment,
                                 canDelete = canModerate || (currentUserId > 0L && comment.userId == currentUserId),
-                                canBlock = canModerate && comment.userId != currentUserId && comment.role != LiveRole.BROADCASTER,
+                                canBlock = canActOnUser,
+                                canModerateUser = canActOnUser,
+                                canPromoteMod = isHost && canActOnUser,
                                 onDelete = { onDeleteComment(comment.id) },
+                                onToggleMod = {
+                                    onModerateUser(
+                                        comment.userId,
+                                        if (isTargetMod) LiveModAction.DEMOTE_MOD else LiveModAction.PROMOTE_MOD
+                                    )
+                                },
+                                onKick = { onModerateUser(comment.userId, LiveModAction.KICK) },
                                 onBlock = { onBlockUser(comment.userId) }
                             )
                         }
@@ -326,7 +352,11 @@ private fun LiveChatRow(
     comment: LiveComment,
     canDelete: Boolean,
     canBlock: Boolean,
+    canModerateUser: Boolean,
+    canPromoteMod: Boolean,
     onDelete: () -> Unit,
+    onToggleMod: () -> Unit,
+    onKick: () -> Unit,
     onBlock: () -> Unit
 ) {
     val highlightBg = when {
@@ -412,6 +442,35 @@ private fun LiveChatRow(
                 fontSize = 14.sp,
                 lineHeight = 19.sp
             )
+        }
+        if (canPromoteMod) {
+            val isTargetMod = comment.role == LiveRole.MODERATOR
+            IconButton(
+                onClick = onToggleMod,
+                modifier = Modifier.testTag(
+                    if (isTargetMod) "live_chat_demote_mod_${comment.userId}" else "live_chat_promote_mod_${comment.userId}"
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = if (isTargetMod) "Remove moderator" else "Make moderator",
+                    tint = if (isTargetMod) Color(0xFF64DFDF) else Color.White.copy(alpha = 0.65f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        if (canModerateUser) {
+            IconButton(
+                onClick = onKick,
+                modifier = Modifier.testTag("live_chat_kick_${comment.userId}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PersonRemove,
+                    contentDescription = "Kick viewer",
+                    tint = Color(0xFFFFD166),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
         if (canDelete) {
             IconButton(onClick = onDelete) {

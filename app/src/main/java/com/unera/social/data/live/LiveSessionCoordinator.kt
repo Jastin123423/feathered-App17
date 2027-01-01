@@ -3,6 +3,8 @@ package com.unera.social.data.live
 import android.content.Context
 import android.content.Intent
 import com.unera.social.data.UserApiService
+import com.unera.social.data.calls.CallsApiService
+import com.unera.social.data.calls.IceServerEntry
 import com.unera.social.model.User
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +55,7 @@ class LiveSessionCoordinator(
     private var activeUser: User? = null
     private var activeAuthToken: String? = null
     private var commentCursor: Long = 0L
+    private var reactionCursor: Long = 0L
     private var signalCursor: Long = 0L
 
     private var syncJob: Job? = null
@@ -60,12 +63,19 @@ class LiveSessionCoordinator(
     private var maintenanceJob: Job? = null
     private var durationJob: Job? = null
     private var shareBannerJob: Job? = null
+    private var offerRetryJob: Job? = null
+    private var turnFallbackJob: Job? = null
+
+    private var viewerOfferReceived: Boolean = false
+    private var viewerIceConnected: Boolean = false
+    private var viewerTurnRetrySent: Boolean = false
 
     fun openBroadcastSetup(currentUser: User, authToken: String?) {
         activeUser = currentUser
         activeAuthToken = authToken
         controller.reset()
         commentCursor = 0L
+        reactionCursor = 0L
         signalCursor = 0L
         _uiState.value = LiveUiState(
             isOpen = true,
@@ -152,6 +162,7 @@ class LiveSessionCoordinator(
             ) {
                 is LiveApiResult.Success -> {
                     commentCursor = 0L
+                    reactionCursor = 0L
                     signalCursor = 0L
                     val session = result.data.copy(
                         role = LiveRole.BROADCASTER,
@@ -205,9 +216,14 @@ class LiveSessionCoordinator(
     fun joinStream(streamId: String, currentUser: User, authToken: String?) {
         activeUser = currentUser
         activeAuthToken = authToken
+        stopLoops()
         controller.reset()
         commentCursor = 0L
+        reactionCursor = 0L
         signalCursor = 0L
+        viewerOfferReceived = false
+        viewerIceConnected = false
+        viewerTurnRetrySent = false
         broadcastManager.ensureViewerSurfaceReady()
 
         _uiState.value = LiveUiState(
@@ -231,13 +247,19 @@ class LiveSessionCoordinator(
                         )
                     }
                     if (!isReplay) {
+                        // Always start /sync polling BEFORE sending join_request so we never miss an early offer.
+                        startSessionLoops(session.id, isReplay = false)
                         if (session.role == LiveRole.BROADCASTER) {
                             startCameraPreviewIfPermitted(_uiState.value.isFrontCamera)
                             startHostHeartbeatLoop(session.id)
                         } else if (session.broadcasterId > 0L) {
-                            broadcastManager.startViewerConnection(session.broadcasterId, this@LiveSessionCoordinator)
+                            broadcastManager.sendJoinRequest(
+                                hostId = session.broadcasterId,
+                                reason = LiveSignalParser.REASON_INITIAL,
+                                emitter = this@LiveSessionCoordinator
+                            )
+                            scheduleViewerOfferRetry(session.broadcasterId)
                         }
-                        startSessionLoops(session.id, isReplay = false)
                     } else {
                         // Load historical comments/reactions for replay view without polling loops.
                         loadReplayMetadata(session.id)
@@ -379,6 +401,7 @@ class LiveSessionCoordinator(
                 )
             ) {
                 is LiveApiResult.Success -> {
+                    commentCursor = LiveSignalParser.advanceCommentCursor(commentCursor, res.data.id)
                     _uiState.update { current ->
                         val (chat, overlay) = controller.mergeComments(
                             currentChat = current.comments,
@@ -589,7 +612,37 @@ class LiveSessionCoordinator(
     }
 
     override fun onViewerWebRtcStateChanged(connected: Boolean) {
+        if (connected) {
+            viewerIceConnected = true
+            turnFallbackJob?.cancel()
+            turnFallbackJob = null
+        }
         _uiState.update { it.copy(isStreamConnectedViaWebRtc = connected) }
+    }
+
+    override fun onViewerIceStateChanged(connected: Boolean, failed: Boolean) {
+        if (connected) {
+            viewerIceConnected = true
+            turnFallbackJob?.cancel()
+            turnFallbackJob = null
+        } else if (failed) {
+            triggerViewerTurnRetry()
+        }
+    }
+
+    override fun onViewerOfferReceived(escalateTurn: Boolean) {
+        viewerOfferReceived = true
+        offerRetryJob?.cancel()
+        offerRetryJob = null
+        if (!escalateTurn && !viewerTurnRetrySent && !viewerIceConnected) {
+            scheduleViewerTurnFallback()
+        }
+    }
+
+    fun onFirstFrameRendered() {
+        _uiState.update { current ->
+            if (current.hasFirstVideoFrame) current else current.copy(hasFirstVideoFrame = true)
+        }
     }
 
     fun shareCurrentStream(context: Context) {
@@ -755,6 +808,7 @@ class LiveSessionCoordinator(
                 val res = LiveStreamApiService.syncStream(
                     streamId = streamId,
                     afterCommentId = commentCursor,
+                    afterReactionId = reactionCursor,
                     afterSignalId = signalCursor,
                     userId = user.id,
                     authToken = activeAuthToken
@@ -769,7 +823,9 @@ class LiveSessionCoordinator(
                             break
                         }
 
+                        val hadInitialReactionCursor = reactionCursor > 0L
                         commentCursor = maxOf(commentCursor, payload.lastCommentCursor)
+                        reactionCursor = maxOf(reactionCursor, payload.lastReactionCursor)
                         signalCursor = maxOf(signalCursor, payload.lastSignalCursor)
 
                         val isHost = _uiState.value.session?.role == LiveRole.BROADCASTER
@@ -778,9 +834,60 @@ class LiveSessionCoordinator(
                             if (signal.fromUserId > 0L && signal.fromUserId == user.id) continue
                             if (signal.toUserId > 0L && signal.toUserId != user.id) continue
                             if (isHost) {
-                                broadcastManager.handleHostSignal(signal, this@LiveSessionCoordinator)
+                                if (signal.type.equals(LiveSignalParser.SIGNAL_JOIN_REQUEST, ignoreCase = true)) {
+                                    val reason = broadcastManager.parseJoinRequestReason(signal.payloadJson)
+                                    val useTurn = LiveSignalParser.shouldUseTurnForJoinReason(reason)
+                                    val targetViewerId = signal.fromUserId
+                                    scope.launch {
+                                        val (servers, poolSize) = resolveLiveIceServers(
+                                            streamId = streamId,
+                                            peerUserId = targetViewerId,
+                                            useTurn = useTurn,
+                                            userId = user.id,
+                                            authToken = activeAuthToken
+                                        )
+                                        if (_uiState.value.isOpen && _uiState.value.session?.id == streamId) {
+                                            broadcastManager.handleHostJoinRequest(
+                                                viewerId = targetViewerId,
+                                                useTurn = useTurn,
+                                                iceServers = servers,
+                                                iceCandidatePoolSize = poolSize,
+                                                emitter = this@LiveSessionCoordinator
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    broadcastManager.handleHostSignal(signal, this@LiveSessionCoordinator)
+                                }
                             } else {
-                                broadcastManager.handleViewerSignal(signal, this@LiveSessionCoordinator)
+                                if (signal.type.equals(LiveSignalParser.SIGNAL_OFFER, ignoreCase = true)) {
+                                    val parsed = broadcastManager.parseSdpSignal(signal.payloadJson) ?: continue
+                                    val hostId = if (signal.fromUserId > 0L) signal.fromUserId else (_uiState.value.session?.broadcasterId ?: 0L)
+                                    if (hostId <= 0L) continue
+                                    viewerOfferReceived = true
+                                    offerRetryJob?.cancel()
+                                    offerRetryJob = null
+                                    scope.launch {
+                                        val (servers, poolSize) = resolveLiveIceServers(
+                                            streamId = streamId,
+                                            peerUserId = user.id,
+                                            useTurn = parsed.escalateTurn,
+                                            userId = user.id,
+                                            authToken = activeAuthToken
+                                        )
+                                        if (_uiState.value.isOpen && _uiState.value.session?.id == streamId) {
+                                            broadcastManager.handleViewerOffer(
+                                                hostId = hostId,
+                                                parsedOffer = parsed,
+                                                iceServers = servers,
+                                                iceCandidatePoolSize = poolSize,
+                                                emitter = this@LiveSessionCoordinator
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    broadcastManager.handleViewerSignal(signal, this@LiveSessionCoordinator)
+                                }
                             }
                         }
 
@@ -792,11 +899,22 @@ class LiveSessionCoordinator(
                                 deletedCommentIds = payload.deletedCommentIds,
                                 blockedUserIds = current.blockedUserIds
                             )
-                            val (reactions, hearts) = controller.applyRemoteReactionCounts(
+                            val (reactions, countHearts) = controller.applyRemoteReactionCounts(
                                 serverCounts = payload.reactionCounts,
                                 currentCounts = current.reactionCounts,
                                 currentHearts = current.floatingHearts
                             )
+                            var hearts = countHearts
+                            if (hadInitialReactionCursor && payload.reactionEvents.isNotEmpty()) {
+                                for (ev in payload.reactionEvents) {
+                                    if (ev.userId > 0L && ev.userId == user.id) continue
+                                    val type = LiveReactionType.entries.firstOrNull { it.emoji == ev.emoji }
+                                        ?: LiveReactionType.LOVE
+                                    repeat(ev.count.coerceIn(1, 4)) {
+                                        hearts = controller.spawnFloatingHeart(type, hearts)
+                                    }
+                                }
+                            }
                             val latestFollow = payload.comments.lastOrNull { it.isFollowNotice }
                             val banner = if (latestFollow != null) {
                                 controller.createBanner(
@@ -806,13 +924,21 @@ class LiveSessionCoordinator(
                             } else {
                                 current.activeBanner
                             }
+                            val resolvedRole = when {
+                                current.session?.role == LiveRole.BROADCASTER -> LiveRole.BROADCASTER
+                                payload.myRole != null -> payload.myRole
+                                payload.isModerator -> LiveRole.MODERATOR
+                                else -> current.session?.role ?: LiveRole.VIEWER
+                            }
                             current.copy(
                                 status = payload.status,
                                 session = current.session?.copy(
                                     viewerCount = payload.viewerCount,
+                                    peakViewers = maxOf(current.session.peakViewers, payload.peakViewers),
+                                    likesCount = maxOf(current.session.likesCount, payload.likesCount),
                                     status = payload.status,
                                     title = payload.title ?: current.session.title,
-                                    role = payload.myRole ?: current.session.role,
+                                    role = resolvedRole,
                                     r2RecordingStatus = payload.r2RecordingStatus ?: current.session.r2RecordingStatus,
                                     playbackUrl = payload.playbackUrl ?: current.session.playbackUrl
                                 ),
@@ -820,7 +946,7 @@ class LiveSessionCoordinator(
                                 overlayComments = overlay,
                                 reactionCounts = reactions,
                                 floatingHearts = hearts,
-                                viewers = if (payload.viewers.isNotEmpty() || current.session?.role != LiveRole.VIEWER) {
+                                viewers = if (payload.viewers.isNotEmpty() || resolvedRole != LiveRole.VIEWER) {
                                     payload.viewers
                                 } else {
                                     current.viewers
@@ -854,7 +980,7 @@ class LiveSessionCoordinator(
                         // Retry cleanly on next sync tick
                     }
                 }
-                delay(1_400L)
+                delay(1_800L)
             }
         }
     }
@@ -937,6 +1063,80 @@ class LiveSessionCoordinator(
         }
     }
 
+    private suspend fun resolveLiveIceServers(
+        streamId: String,
+        peerUserId: Long,
+        useTurn: Boolean,
+        userId: Long,
+        authToken: String?
+    ): Pair<List<IceServerEntry>, Int> {
+        return try {
+            val resp = if (useTurn && peerUserId > 0L && userId > 0L) {
+                CallsApiService.fetchTurnIceServers(
+                    callId = LiveSignalParser.buildLiveTurnCallId(streamId, peerUserId),
+                    callMode = "video",
+                    userId = userId,
+                    token = authToken
+                )
+            } else {
+                CallsApiService.fetchStunIceServers(userId = userId, token = authToken)
+            }
+            resp.iceServers to resp.iceCandidatePoolSize
+        } catch (_: Exception) {
+            // Fall back cleanly to Stage 1 STUN if TURN fetch is temporarily unavailable
+            val fallback = try {
+                CallsApiService.fetchStunIceServers(userId = userId, token = authToken)
+            } catch (_: Exception) {
+                null
+            }
+            if (fallback != null) {
+                fallback.iceServers to fallback.iceCandidatePoolSize
+            } else {
+                CallsApiService.defaultStunServers to 2
+            }
+        }
+    }
+
+    private fun scheduleViewerOfferRetry(hostId: Long) {
+        offerRetryJob?.cancel()
+        offerRetryJob = scope.launch {
+            delay(4_000L)
+            val state = _uiState.value
+            if (!state.isOpen || state.status == LiveStreamStatus.ENDED || viewerOfferReceived || hostId <= 0L) return@launch
+            broadcastManager.sendJoinRequest(
+                hostId = hostId,
+                reason = LiveSignalParser.REASON_RETRY,
+                emitter = this@LiveSessionCoordinator
+            )
+        }
+    }
+
+    private fun scheduleViewerTurnFallback() {
+        turnFallbackJob?.cancel()
+        turnFallbackJob = scope.launch {
+            delay(5_000L)
+            if (!viewerIceConnected) {
+                triggerViewerTurnRetry()
+            }
+        }
+    }
+
+    private fun triggerViewerTurnRetry() {
+        if (viewerTurnRetrySent || viewerIceConnected) return
+        val state = _uiState.value
+        val session = state.session ?: return
+        if (!state.isOpen || state.status == LiveStreamStatus.ENDED || session.broadcasterId <= 0L) return
+        if (session.role == LiveRole.BROADCASTER) return
+        viewerTurnRetrySent = true
+        turnFallbackJob?.cancel()
+        turnFallbackJob = null
+        broadcastManager.sendJoinRequest(
+            hostId = session.broadcasterId,
+            reason = LiveSignalParser.REASON_TURN_RETRY,
+            emitter = this@LiveSessionCoordinator
+        )
+    }
+
     private fun stopLoops() {
         syncJob?.cancel()
         syncJob = null
@@ -948,6 +1148,10 @@ class LiveSessionCoordinator(
         durationJob = null
         shareBannerJob?.cancel()
         shareBannerJob = null
+        offerRetryJob?.cancel()
+        offerRetryJob = null
+        turnFallbackJob?.cancel()
+        turnFallbackJob = null
     }
 
     fun formatDuration(seconds: Long): String = controller.formatDuration(seconds)

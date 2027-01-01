@@ -25,6 +25,7 @@ import androidx.core.app.Person
 import com.unera.social.MainActivity
 import com.unera.social.R
 import com.unera.social.data.IncomingCall
+import com.unera.social.notifications.NotificationIconHelper
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -486,7 +487,7 @@ object IncomingCallNotificationManager {
         ).setIsVideo(isVideo)
 
         val builder = NotificationCompat.Builder(appContext, IncomingCallCoordinator.CALL_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_feather_logo)
+            .apply { NotificationIconHelper.applyAppIcon(appContext, this) }
             .setColor(0xFF1877F2.toInt())
             .setContentTitle(call.callerName.ifBlank { "Feathered User" })
             .setContentText(subtitle)

@@ -18,9 +18,9 @@ class LiveStreamController(
 ) {
     companion object {
         const val MAX_CHAT_COMMENTS = 250
-        const val MAX_OVERLAY_COMMENTS = 5
-        const val OVERLAY_COMMENT_TTL_MS = 10_000L
-        const val MAX_FLOATING_HEARTS = 24
+        const val MAX_OVERLAY_COMMENTS = 6
+        const val OVERLAY_COMMENT_TTL_MS = 16_000L
+        const val MAX_FLOATING_HEARTS = 20
         const val HEART_MIN_DURATION_MS = 2_400L
         const val HEART_MAX_DURATION_MS = 3_600L
         const val BANNER_TTL_MS = 3_800L

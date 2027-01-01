@@ -2,6 +2,8 @@ package com.unera.social.ui.live
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -103,10 +105,12 @@ import com.unera.social.data.live.LiveStreamStatus
 import com.unera.social.data.live.LiveUiState
 import com.unera.social.model.User
 import com.unera.social.ui.theme.InterFontFamily
+import androidx.compose.ui.zIndex
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
+import java.util.concurrent.atomic.AtomicReference
 
 private val LiveScreenBg = Color(0xFF0A0A0D)
 private val LiveRedPrimary = Color(0xFFFE2C55)
@@ -234,6 +238,7 @@ fun LiveStreamOverlayHost(
                     onSetModerationSheet = { coordinator.setShowModerationSheet(it) },
                     onSetTitleDialog = { coordinator.setShowTitleEditDialog(it) },
                     onDismissError = { coordinator.dismissError() },
+                    onFirstFrameRendered = { coordinator.onFirstFrameRendered() },
                     onEndOrLeave = { saveRecording -> coordinator.endOrLeaveLive(saveRecording) },
                     modifier = stageModifier
                 )
@@ -619,6 +624,7 @@ private fun LiveActiveStageContent(
     onSetModerationSheet: (Boolean) -> Unit,
     onSetTitleDialog: (Boolean) -> Unit,
     onDismissError: () -> Unit,
+    onFirstFrameRendered: () -> Unit,
     onEndOrLeave: (saveRecording: Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -630,6 +636,7 @@ private fun LiveActiveStageContent(
     var showReactionPicker by remember { mutableStateOf(false) }
     var showEndConfirmDialog by remember { mutableStateOf(false) }
     var saveRecordingChecked by remember { mutableStateOf(true) }
+    var lastStageTapMs by remember { mutableStateOf(0L) }
 
     BackHandler {
         when {
@@ -649,7 +656,16 @@ private fun LiveActiveStageContent(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) {
-                if (showReactionPicker) showReactionPicker = false
+                if (showReactionPicker) {
+                    showReactionPicker = false
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastStageTapMs in 1L..299L) {
+                    onReaction(LiveReactionType.LOVE)
+                    lastStageTapMs = 0L
+                } else {
+                    lastStageTapMs = now
+                }
             }
     ) {
         // 1. Video layer: Broadcaster camera | Viewer live WebRTC track | Replay ExoPlayer
@@ -659,7 +675,8 @@ private fun LiveActiveStageContent(
                     videoTrack = if (uiState.cameraEnabled) localVideoTrack else null,
                     eglBaseContext = eglBaseContext,
                     mirror = uiState.isFrontCamera,
-                    modifier = Modifier.fillMaxSize()
+                    onFirstFrameRendered = onFirstFrameRendered,
+                    modifier = Modifier.fillMaxSize().zIndex(0f)
                 )
             }
             remoteVideoTrack != null && eglBaseContext != null && session?.isReplay == false -> {
@@ -667,18 +684,23 @@ private fun LiveActiveStageContent(
                     videoTrack = remoteVideoTrack,
                     eglBaseContext = eglBaseContext,
                     mirror = false,
-                    modifier = Modifier.fillMaxSize()
+                    onFirstFrameRendered = onFirstFrameRendered,
+                    modifier = Modifier.fillMaxSize().zIndex(0f)
                 )
             }
             else -> {
+                val hostLabel = session?.broadcasterName?.ifBlank { "broadcaster" } ?: "broadcaster"
                 LiveViewerPlayerSurface(
                     playbackUrl = session?.playbackUrl,
                     waitingMessage = when {
                         uiState.status == LiveStreamStatus.ENDED -> "This live stream has ended."
                         uiState.kickedOrBlockedMessage != null -> uiState.kickedOrBlockedMessage
-                        else -> "Connecting to broadcaster video…"
+                        else -> "Connecting to $hostLabel…"
                     },
-                    modifier = Modifier.fillMaxSize()
+                    broadcasterName = session?.broadcasterName,
+                    broadcasterAvatar = session?.broadcasterAvatar,
+                    showAvatar = uiState.status != LiveStreamStatus.ENDED && uiState.kickedOrBlockedMessage == null,
+                    modifier = Modifier.fillMaxSize().zIndex(0f)
                 )
             }
         }
@@ -689,6 +711,7 @@ private fun LiveActiveStageContent(
                 .fillMaxWidth()
                 .height(150.dp)
                 .align(Alignment.TopCenter)
+                .zIndex(1f)
                 .background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent)))
         )
         Box(
@@ -696,14 +719,22 @@ private fun LiveActiveStageContent(
                 .fillMaxWidth()
                 .height(310.dp)
                 .align(Alignment.BottomCenter)
+                .zIndex(1f)
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD9000000))))
         )
 
-        // 3. Connecting loader indicator
-        if (uiState.status == LiveStreamStatus.CONNECTING) {
+        // 3. Connecting loader indicator — hidden immediately once first video frame renders
+        val showConnectingOverlay = session?.isReplay == false &&
+            uiState.kickedOrBlockedMessage == null &&
+            (
+                uiState.status == LiveStreamStatus.CONNECTING ||
+                    (!isBroadcaster && remoteVideoTrack != null && !uiState.hasFirstVideoFrame)
+                )
+        if (showConnectingOverlay) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
+                    .zIndex(2f)
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color(0x99000000))
                     .padding(horizontal = 20.dp, vertical = 14.dp)
@@ -718,7 +749,11 @@ private fun LiveActiveStageContent(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Connecting to live stream…",
+                        text = if (!isBroadcaster && remoteVideoTrack != null) {
+                            "Loading live video…"
+                        } else {
+                            "Connecting to live stream…"
+                        },
                         color = Color.White,
                         fontFamily = InterFontFamily,
                         fontSize = 13.sp,
@@ -733,6 +768,7 @@ private fun LiveActiveStageContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
+                .zIndex(3f)
                 .statusBarsPadding()
         ) {
             LiveTopOverlay(
@@ -748,6 +784,11 @@ private fun LiveActiveStageContent(
                     } else {
                         onEndOrLeave(true)
                     }
+                },
+                onViewerCountClick = if (canModerate && session?.isReplay == false) {
+                    { onSetModerationSheet(true) }
+                } else {
+                    null
                 }
             )
 
@@ -840,7 +881,7 @@ private fun LiveActiveStageContent(
             )
         }
 
-        // 5. Right-side broadcaster vertical control rail
+        // 5. Right-side broadcaster vertical control rail (must draw above video & scrims)
         if (isBroadcaster && session?.isReplay == false) {
             LiveBroadcasterControlsRail(
                 micEnabled = uiState.micEnabled,
@@ -852,15 +893,17 @@ private fun LiveActiveStageContent(
                 onOpenModeration = { onSetModerationSheet(true) },
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
+                    .zIndex(3f)
                     .padding(end = 10.dp, top = 40.dp)
             )
         }
 
-        // 6. Floating animated hearts layer
+        // 6. Floating animated hearts layer (must draw above video & scrims)
         LiveFloatingReactionsLayer(
             hearts = uiState.floatingHearts,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
+                .zIndex(2f)
                 .width(120.dp)
                 .height(320.dp)
                 .navigationBarsPadding()
@@ -872,6 +915,7 @@ private fun LiveActiveStageContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
+                .zIndex(3f)
                 .navigationBarsPadding()
                 .imePadding()
         ) {
@@ -904,7 +948,7 @@ private fun LiveActiveStageContent(
                     }
                 },
                 isSending = uiState.isSendingComment,
-                isBroadcaster = canModerate,
+                isBroadcaster = isBroadcaster,
                 showReactionPicker = showReactionPicker,
                 onToggleReactionPicker = { showReactionPicker = !showReactionPicker },
                 onQuickHeartTap = { onReaction(LiveReactionType.LOVE) },
@@ -914,7 +958,13 @@ private fun LiveActiveStageContent(
                     if (canModerate) onSetModerationSheet(true) else onSetChatSheet(true)
                 },
                 walletEnabled = session?.walletEnabled == true,
-                shareConfirmationVisible = uiState.shareConfirmationVisible
+                shareConfirmationVisible = uiState.shareConfirmationVisible,
+                onOpenChatSheet = { onSetChatSheet(true) },
+                onEndBroadcastClick = if (isBroadcaster && session?.isReplay == false) {
+                    { showEndConfirmDialog = true }
+                } else {
+                    null
+                }
             )
         }
     }
@@ -936,7 +986,10 @@ private fun LiveActiveStageContent(
             },
             onDeleteComment = onDeleteComment,
             onBlockUser = { uid -> onModerateViewer(uid, LiveModAction.BLOCK) },
-            onDismiss = { onSetChatSheet(false) }
+            onDismiss = { onSetChatSheet(false) },
+            hostId = session?.broadcasterId ?: 0L,
+            isHost = isBroadcaster,
+            onModerateUser = onModerateViewer
         )
     }
 
@@ -1101,6 +1154,7 @@ private fun LiveCameraSurface(
     videoTrack: VideoTrack?,
     eglBaseContext: EglBase.Context?,
     mirror: Boolean,
+    onFirstFrameRendered: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (videoTrack == null || eglBaseContext == null) {
@@ -1120,50 +1174,68 @@ private fun LiveCameraSurface(
         return
     }
 
-    var activeRenderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val attachedTrackRef = remember { AtomicReference<VideoTrack?>(null) }
+    val releasedRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val firstFrameCallback = remember { AtomicReference(onFirstFrameRendered) }
+    firstFrameCallback.set(onFirstFrameRendered)
 
-    DisposableEffect(videoTrack, activeRenderer) {
-        val renderer = activeRenderer
-        if (renderer != null) {
-            videoTrack.addSink(renderer)
-        }
-        onDispose {
-            if (renderer != null) {
-                try {
-                    videoTrack.removeSink(renderer)
-                } catch (_: Exception) {
-                }
+    val rendererEvents = remember(eglBaseContext) {
+        object : RendererCommon.RendererEvents {
+            override fun onFirstFrameRendered() {
+                mainHandler.post { firstFrameCallback.get().invoke() }
             }
+
+            override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) = Unit
         }
     }
 
-    DisposableEffect(eglBaseContext) {
-        onDispose {
-            try {
-                activeRenderer?.release()
-            } catch (_: Exception) {
+    fun attachTrackSafely(renderer: SurfaceViewRenderer, track: VideoTrack) {
+        mainHandler.post {
+            if (releasedRef.get()) return@post
+            if (attachedTrackRef.get() === track) return@post
+            attachedTrackRef.getAndSet(track)?.let { prev ->
+                try { prev.removeSink(renderer) } catch (_: Exception) {}
             }
-            activeRenderer = null
+            try {
+                track.setEnabled(true)
+                track.addSink(renderer)
+            } catch (_: Exception) {
+                attachedTrackRef.compareAndSet(track, null)
+            }
         }
     }
 
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
+            releasedRef.set(false)
             SurfaceViewRenderer(ctx).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                init(eglBaseContext, null)
+                setZOrderMediaOverlay(false)
+                init(eglBaseContext, rendererEvents)
                 setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
                 setEnableHardwareScaler(true)
                 setMirror(mirror)
-                activeRenderer = this
+                attachTrackSafely(this, videoTrack)
             }
         },
         update = { renderer ->
             renderer.setMirror(mirror)
+            attachTrackSafely(renderer, videoTrack)
+        },
+        onRelease = { renderer ->
+            releasedRef.set(true)
+            // Remove sink strictly BEFORE releasing the renderer to avoid native frame crashes/stalls.
+            val prevTrack = attachedTrackRef.getAndSet(null)
+            if (prevTrack != null) {
+                try { prevTrack.removeSink(renderer) } catch (_: Exception) {}
+            }
+            try { renderer.clearImage() } catch (_: Exception) {}
+            try { renderer.release() } catch (_: Exception) {}
         }
     )
 }
@@ -1172,6 +1244,9 @@ private fun LiveCameraSurface(
 private fun LiveViewerPlayerSurface(
     playbackUrl: String?,
     waitingMessage: String,
+    broadcasterName: String? = null,
+    broadcasterAvatar: String? = null,
+    showAvatar: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1182,14 +1257,46 @@ private fun LiveViewerPlayerSurface(
             ),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = waitingMessage,
-                color = Color.White.copy(alpha = 0.72f),
-                fontFamily = InterFontFamily,
-                fontSize = 14.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 24.dp)
-            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.padding(horizontal = 28.dp)
+            ) {
+                if (showAvatar) {
+                    Box(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF2B2D35))
+                            .border(2.dp, LiveRedPrimary.copy(alpha = 0.85f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (!broadcasterAvatar.isNullOrBlank()) {
+                            AsyncImage(
+                                model = broadcasterAvatar,
+                                contentDescription = broadcasterName ?: "Broadcaster",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Text(
+                                text = (broadcasterName?.firstOrNull() ?: 'L').uppercase(),
+                                color = Color.White,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 30.sp
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = waitingMessage,
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontFamily = InterFontFamily,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
         return
     }

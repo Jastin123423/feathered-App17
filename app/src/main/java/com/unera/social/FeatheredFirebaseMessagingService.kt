@@ -15,6 +15,7 @@ import com.unera.social.data.FcmTokenManager
 import com.unera.social.data.UserSessionManager
 import com.unera.social.notifications.ApiNotificationPopupHelper
 import com.unera.social.notifications.AppIconBadgeManager
+import com.unera.social.notifications.NotificationIconHelper
 import com.unera.social.service.IncomingCallCoordinator
 import com.unera.social.service.IncomingCallNotificationManager
 import com.unera.social.service.IncomingRingtonePlayer
@@ -184,7 +185,7 @@ class FeatheredFirebaseMessagingService : FirebaseMessagingService() {
         val badgeCount = AppIconBadgeManager.incrementBadgeCount(applicationContext)
 
         val notificationBuilder = NotificationCompat.Builder(this, FcmTokenManager.NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
+            .apply { NotificationIconHelper.applyAppIcon(applicationContext, this) }
             .setColor(0xFF1877F2.toInt())
             .setContentTitle(title)
             .setContentText(body)
@@ -200,7 +201,7 @@ class FeatheredFirebaseMessagingService : FirebaseMessagingService() {
             .setGroup(groupKey)
 
         val summaryNotification = NotificationCompat.Builder(this, FcmTokenManager.NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
+            .apply { NotificationIconHelper.applyAppIcon(applicationContext, this) }
             .setColor(0xFF1877F2.toInt())
             .setContentTitle(getString(R.string.app_name))
             .setContentText(body)

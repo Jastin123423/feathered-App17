@@ -3,10 +3,13 @@ package com.unera.social.data.live
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.unera.social.data.calls.CallSdpOptimizer
 import com.unera.social.data.calls.CallsApiService
+import com.unera.social.data.calls.IceServerEntry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +26,7 @@ import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
@@ -43,21 +47,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 interface LiveSignalEmitter {
     fun onSendSignal(toUserId: Long, type: String, payload: JSONObject)
     fun onViewerWebRtcStateChanged(connected: Boolean)
+    fun onViewerIceStateChanged(connected: Boolean, failed: Boolean) = Unit
+    fun onViewerOfferReceived(escalateTurn: Boolean) = Unit
 }
 
 /**
- * LiveBroadcastManager
+ * Dedicated star-topology WebRTC broadcaster & viewer engine reusing `stream-webrtc-android`
+ * without touching `FeatheredWebRtcManager` 1-to-1 calling.
  *
- * Dedicated star-topology WebRTC broadcaster & viewer engine reusing the project's
- * existing `stream-webrtc-android` (EglBase, Camera2Enumerator, SurfaceTextureHelper,
- * VideoTrack, AudioTrack) and `CallsApiService.defaultStunServers` / `CallSdpOptimizer`
- * without modifying or interfering with `FeatheredWebRtcManager` 1-to-1 calling.
- *
- * Topology:
- * - Host keeps up to [MAX_VIEWER_PEERS] send-only PeerConnections (one per viewer).
- * - Viewer keeps 1 receive-only PeerConnection connected to the host.
- * - Camera flip, mic mute, and camera off apply instantaneously to the shared local tracks
- *   with zero renegotiation.
+ * Contract:
+ * - Viewer sends `join_request` with `{ "reason": "initial" | "retry" | "turn_retry" }`.
+ * - Host maintains up to [MAX_VIEWER_PEERS] send-only PeerConnections (one per viewer),
+ *   caps video sender bitrate to ~420 kbps / 24 fps, and emits flat offers with `escalate_turn`.
+ * - Viewer parses flat and wrapped SDP offers, attaches receive-only transceivers, handles both
+ *   `onTrack` and `onAddStream`, enables incoming tracks, and replies with flat answers.
  */
 class LiveBroadcastManager(private val appContext: Context) {
 
@@ -65,12 +68,17 @@ class LiveBroadcastManager(private val appContext: Context) {
         private const val TAG = "LiveBroadcastManager"
         private const val CAPTURE_WIDTH = 720
         private const val CAPTURE_HEIGHT = 1280
-        private const val CAPTURE_FPS = 30
+        private const val FALLBACK_CAPTURE_WIDTH = 480
+        private const val FALLBACK_CAPTURE_HEIGHT = 640
+        private const val CAPTURE_FPS = 24
+        private const val MAX_VIDEO_BITRATE_BPS = 420_000
         private const val MAX_VIEWER_PEERS = 8
-        private const val STREAM_ID = "feathered_live_stream"
+        private const val STREAM_ID = "live"
         private const val AUDIO_TRACK_ID = "live_local_audio_0"
         private const val VIDEO_TRACK_ID = "live_local_video_0"
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
@@ -115,6 +123,9 @@ class LiveBroadcastManager(private val appContext: Context) {
     fun ensureViewerSurfaceReady(): EglBase.Context? {
         return try {
             ensureFactoryAndEgl(captureAudio = false)
+            _remoteVideoTrack.value = null
+            viewerRemoteDescReady = false
+            pendingIceByPeer.clear()
             eglBase?.eglBaseContext
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initialize viewer EGL: ${e.message}", e)
@@ -153,13 +164,20 @@ class LiveBroadcastManager(private val appContext: Context) {
 
             val egl = eglBase ?: return false
             val f = factory ?: return false
-            val helper = SurfaceTextureHelper.create("LiveCaptureThread", egl.eglBaseContext)
-            surfaceTextureHelper = helper
 
+            // Exact capture order: VideoSource -> SurfaceTextureHelper -> initialize -> startCapture
             val vSource = f.createVideoSource(capturer.isScreencast)
             videoSource = vSource
+
+            val helper = SurfaceTextureHelper.create("CaptureThread", egl.eglBaseContext)
+            surfaceTextureHelper = helper
+
             capturer.initialize(helper, appContext, vSource.capturerObserver)
-            capturer.startCapture(CAPTURE_WIDTH, CAPTURE_HEIGHT, CAPTURE_FPS)
+            if (!startCapturerWithFallback(capturer)) {
+                _cameraError.value = "Could not start camera capture on this device."
+                stop()
+                return false
+            }
 
             val track = f.createVideoTrack(VIDEO_TRACK_ID, vSource).apply {
                 setEnabled(isCameraEnabled)
@@ -195,7 +213,66 @@ class LiveBroadcastManager(private val appContext: Context) {
     }
 
     /**
-     * Handles an incoming star-topology WebRTC signal for the BROADCASTER (host) role.
+     * Parses a `join_request` signal payload to decide whether TURN fallback is requested.
+     */
+    fun parseJoinRequestReason(payloadJson: String): String = try {
+        val obj = JSONObject(payloadJson)
+        LiveSignalParser.normalizeJoinReason(obj.optString("reason", LiveSignalParser.REASON_INITIAL))
+    } catch (_: Exception) {
+        LiveSignalParser.REASON_INITIAL
+    }
+
+    /**
+     * Parses an incoming SDP offer/answer payload defensively (flat and wrapped forms).
+     */
+    fun parseSdpSignal(payloadJson: String, defaultType: String = LiveSignalParser.SIGNAL_OFFER): ParsedLiveSdpPayload? {
+        return try {
+            val obj = JSONObject(payloadJson)
+            val nestedObj = obj.optJSONObject("sdp")
+            val flatSdp = if (nestedObj == null) obj.optString("sdp") else null
+            val escalateTurn = obj.optBoolean("escalate_turn", false) ||
+                (nestedObj?.optBoolean("escalate_turn", false) == true)
+            LiveSignalParser.resolveSdpPayload(
+                rawType = obj.optString("type").takeIf { it.isNotBlank() },
+                flatSdp = flatSdp,
+                nestedType = nestedObj?.optString("type"),
+                nestedSdp = nestedObj?.optString("sdp"),
+                escalateTurn = escalateTurn,
+                defaultType = defaultType
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Handles host-side `join_request` after the coordinator fetches Stage 1 STUN or Stage 2 TURN.
+     */
+    @Synchronized
+    fun handleHostJoinRequest(
+        viewerId: Long,
+        useTurn: Boolean,
+        iceServers: List<IceServerEntry>,
+        iceCandidatePoolSize: Int = 2,
+        emitter: LiveSignalEmitter
+    ) {
+        if (viewerId <= 0L) return
+        if (hostViewerPeers.size >= MAX_VIEWER_PEERS && !hostViewerPeers.containsKey(viewerId)) {
+            Log.w(TAG, "Star-topology peer cap ($MAX_VIEWER_PEERS) reached; skipping viewer $viewerId")
+            return
+        }
+        createHostOfferForViewer(
+            viewerId = viewerId,
+            escalateTurn = useTurn,
+            iceServers = iceServers,
+            iceCandidatePoolSize = iceCandidatePoolSize,
+            emitter = emitter
+        )
+    }
+
+    /**
+     * Handles synchronous host-side WebRTC signals (`answer`, `ice`, `leave`).
+     * `join_request` is routed through [handleHostJoinRequest] after async ICE fetch.
      */
     @Synchronized
     fun handleHostSignal(signal: LiveSignalEvent, emitter: LiveSignalEmitter) {
@@ -203,17 +280,24 @@ class LiveBroadcastManager(private val appContext: Context) {
         if (viewerId <= 0L) return
 
         when (signal.type.lowercase()) {
-            "join" -> {
-                if (hostViewerPeers.size >= MAX_VIEWER_PEERS && !hostViewerPeers.containsKey(viewerId)) {
-                    Log.w(TAG, "Star-topology peer cap ($MAX_VIEWER_PEERS) reached; skipping viewer $viewerId")
-                    return
-                }
-                createHostOfferForViewer(viewerId, emitter)
+            LiveSignalParser.SIGNAL_JOIN_REQUEST -> {
+                val reason = parseJoinRequestReason(signal.payloadJson)
+                handleHostJoinRequest(
+                    viewerId = viewerId,
+                    useTurn = LiveSignalParser.shouldUseTurnForJoinReason(reason),
+                    iceServers = CallsApiService.defaultStunServers,
+                    iceCandidatePoolSize = 2,
+                    emitter = emitter
+                )
             }
 
-            "answer" -> {
+            LiveSignalParser.SIGNAL_ANSWER -> {
                 val pc = hostViewerPeers[viewerId] ?: return
-                val sdp = parseSdpFromPayload(signal.payloadJson) ?: return
+                if (pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                    Log.w(TAG, "Ignoring host answer for viewer $viewerId in state ${pc.signalingState()}")
+                    return
+                }
+                val parsed = parseSdpSignal(signal.payloadJson, defaultType = LiveSignalParser.SIGNAL_ANSWER) ?: return
                 pc.setRemoteDescription(
                     simpleSdpObserver(
                         onSuccess = {
@@ -222,43 +306,198 @@ class LiveBroadcastManager(private val appContext: Context) {
                         },
                         onFailure = { err -> Log.w(TAG, "Host setRemoteDescription(answer) failed for $viewerId: $err") }
                     ),
-                    SessionDescription(SessionDescription.Type.ANSWER, sdp)
+                    SessionDescription(SessionDescription.Type.ANSWER, parsed.sdp)
                 )
             }
 
-            "ice" -> {
+            LiveSignalParser.SIGNAL_ICE -> {
                 val candidate = parseIceCandidate(signal.payloadJson) ?: return
                 val pc = hostViewerPeers[viewerId]
-                if (pc != null && hostRemoteDescReady[viewerId] == true) {
-                    pc.addIceCandidate(candidate)
+                if (pc != null && (hostRemoteDescReady[viewerId] == true || pc.remoteDescription != null)) {
+                    try {
+                        pc.addIceCandidate(candidate)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Host addIceCandidate failed for $viewerId: ${e.message}")
+                    }
                 } else {
                     pendingIceByPeer.getOrPut(viewerId) { mutableListOf() }.add(candidate)
                 }
             }
 
-            "leave" -> {
+            LiveSignalParser.SIGNAL_LEAVE -> {
                 closeHostViewerPeer(viewerId)
             }
         }
     }
 
     /**
-     * Starts a viewer receive-only PeerConnection handshake by sending `join` to the host.
+     * Sends a `join_request` signal to the host with the specified reason
+     * (`initial`, `retry`, or `turn_retry`).
      */
     @Synchronized
-    fun startViewerConnection(hostId: Long, emitter: LiveSignalEmitter) {
+    fun sendJoinRequest(
+        hostId: Long,
+        reason: String = LiveSignalParser.REASON_INITIAL,
+        emitter: LiveSignalEmitter
+    ) {
         if (hostId <= 0L) return
         viewerHostId = hostId
         ensureFactoryAndEgl(captureAudio = false)
         emitter.onSendSignal(
             toUserId = hostId,
-            type = "join",
-            payload = JSONObject().apply { put("role", "viewer") }
+            type = LiveSignalParser.SIGNAL_JOIN_REQUEST,
+            payload = JSONObject().apply {
+                put("reason", LiveSignalParser.normalizeJoinReason(reason))
+            }
         )
     }
 
     /**
-     * Handles an incoming star-topology WebRTC signal for the VIEWER role.
+     * Handles viewer-side `offer` after the coordinator resolves Stage 1 STUN or Stage 2 TURN.
+     */
+    @Synchronized
+    fun handleViewerOffer(
+        hostId: Long,
+        parsedOffer: ParsedLiveSdpPayload,
+        iceServers: List<IceServerEntry>,
+        iceCandidatePoolSize: Int = 2,
+        emitter: LiveSignalEmitter
+    ) {
+        if (hostId <= 0L) return
+        viewerHostId = hostId
+        ensureFactoryAndEgl(captureAudio = false)
+        val f = factory ?: return
+
+        closeViewerPeer()
+        viewerRemoteDescReady = false
+        emitter.onViewerOfferReceived(parsedOffer.escalateTurn)
+
+        val pc = f.createPeerConnection(buildRtcConfig(iceServers, iceCandidatePoolSize), object : PeerConnection.Observer {
+            override fun onIceCandidate(candidate: IceCandidate) {
+                emitter.onSendSignal(hostId, LiveSignalParser.SIGNAL_ICE, candidate.toPayloadJson())
+            }
+
+            override fun onTrack(transceiver: RtpTransceiver) {
+                val track = transceiver.receiver.track() ?: return
+                if (track is VideoTrack) {
+                    track.setEnabled(true)
+                    mainHandler.post { _remoteVideoTrack.value = track }
+                } else if (track is AudioTrack) {
+                    track.setEnabled(true)
+                }
+            }
+
+            override fun onAddStream(stream: MediaStream) {
+                stream.audioTracks.forEach { it.setEnabled(true) }
+                stream.videoTracks.firstOrNull()?.let { track ->
+                    track.setEnabled(true)
+                    mainHandler.post { _remoteVideoTrack.value = track }
+                }
+            }
+
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+                when (state) {
+                    PeerConnection.IceConnectionState.CONNECTED,
+                    PeerConnection.IceConnectionState.COMPLETED -> {
+                        emitter.onViewerIceStateChanged(connected = true, failed = false)
+                        emitter.onViewerWebRtcStateChanged(true)
+                    }
+                    PeerConnection.IceConnectionState.FAILED -> {
+                        emitter.onViewerIceStateChanged(connected = false, failed = true)
+                        emitter.onViewerWebRtcStateChanged(false)
+                    }
+                    PeerConnection.IceConnectionState.DISCONNECTED,
+                    PeerConnection.IceConnectionState.CLOSED -> {
+                        emitter.onViewerWebRtcStateChanged(false)
+                    }
+                    else -> Unit
+                }
+            }
+
+            override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+                when (newState) {
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        emitter.onViewerIceStateChanged(connected = true, failed = false)
+                        emitter.onViewerWebRtcStateChanged(true)
+                    }
+                    PeerConnection.PeerConnectionState.FAILED -> {
+                        emitter.onViewerIceStateChanged(connected = false, failed = true)
+                        emitter.onViewerWebRtcStateChanged(false)
+                    }
+                    PeerConnection.PeerConnectionState.DISCONNECTED,
+                    PeerConnection.PeerConnectionState.CLOSED -> {
+                        emitter.onViewerWebRtcStateChanged(false)
+                    }
+                    else -> Unit
+                }
+            }
+
+            override fun onSignalingChange(s: PeerConnection.SignalingState) = Unit
+            override fun onIceConnectionReceivingChange(r: Boolean) = Unit
+            override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) = Unit
+            override fun onIceCandidatesRemoved(c: Array<out IceCandidate>) = Unit
+            override fun onRemoveStream(stream: MediaStream) = Unit
+            override fun onDataChannel(dc: DataChannel) = Unit
+            override fun onRenegotiationNeeded() = Unit
+        }) ?: return
+
+        viewerPeerConnection = pc
+
+        // Add receive-only transceivers before setRemoteDescription so Unified Plan always surfaces remote tracks.
+        try {
+            val recvOnlyInit = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+            pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, recvOnlyInit)
+            pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, recvOnlyInit)
+        } catch (e: Exception) {
+            Log.w(TAG, "Viewer addTransceiver(RECV_ONLY) warning: ${e.message}")
+        }
+
+        pc.setRemoteDescription(
+            simpleSdpObserver(
+                onSuccess = {
+                    viewerRemoteDescReady = true
+                    flushPendingIceCandidates(hostId, pc)
+                    val constraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+                    }
+                    pc.createAnswer(object : SdpObserver {
+                        override fun onCreateSuccess(answer: SessionDescription) {
+                            pc.setLocalDescription(
+                                simpleSdpObserver(
+                                    onSuccess = {
+                                        emitter.onSendSignal(
+                                            toUserId = hostId,
+                                            type = LiveSignalParser.SIGNAL_ANSWER,
+                                            payload = JSONObject().apply {
+                                                put("type", LiveSignalParser.SIGNAL_ANSWER)
+                                                put("sdp", answer.description)
+                                            }
+                                        )
+                                    },
+                                    onFailure = { err -> Log.w(TAG, "Viewer setLocalDescription(answer) failed: $err") }
+                                ),
+                                answer
+                            )
+                        }
+
+                        override fun onCreateFailure(err: String?) {
+                            Log.w(TAG, "Viewer createAnswer failed: $err")
+                        }
+
+                        override fun onSetSuccess() = Unit
+                        override fun onSetFailure(err: String?) = Unit
+                    }, constraints)
+                },
+                onFailure = { err -> Log.w(TAG, "Viewer setRemoteDescription(offer) failed: $err") }
+            ),
+            SessionDescription(SessionDescription.Type.OFFER, parsedOffer.sdp)
+        )
+    }
+
+    /**
+     * Handles synchronous viewer-side signals (`ice`; `offer` is routed through [handleViewerOffer]
+     * after async Stage 1/Stage 2 ICE resolution).
      */
     @Synchronized
     fun handleViewerSignal(signal: LiveSignalEvent, emitter: LiveSignalEmitter) {
@@ -266,100 +505,26 @@ class LiveBroadcastManager(private val appContext: Context) {
         if (hostId <= 0L) return
 
         when (signal.type.lowercase()) {
-            "offer" -> {
-                val sdp = parseSdpFromPayload(signal.payloadJson) ?: return
-                ensureFactoryAndEgl(captureAudio = false)
-                val f = factory ?: return
-
-                viewerPeerConnection?.close()
-                viewerPeerConnection?.dispose()
-                viewerRemoteDescReady = false
-
-                val pc = f.createPeerConnection(buildRtcConfig(), object : PeerConnection.Observer {
-                    override fun onIceCandidate(candidate: IceCandidate) {
-                        emitter.onSendSignal(hostId, "ice", candidate.toPayloadJson())
-                    }
-
-                    override fun onTrack(transceiver: RtpTransceiver) {
-                        val track = transceiver.receiver.track()
-                        if (track is VideoTrack) {
-                            _remoteVideoTrack.value = track
-                        }
-                    }
-
-                    override fun onAddStream(stream: MediaStream) {
-                        stream.videoTracks.firstOrNull()?.let { _remoteVideoTrack.value = it }
-                    }
-
-                    override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-                        when (newState) {
-                            PeerConnection.PeerConnectionState.CONNECTED -> emitter.onViewerWebRtcStateChanged(true)
-                            PeerConnection.PeerConnectionState.FAILED,
-                            PeerConnection.PeerConnectionState.DISCONNECTED,
-                            PeerConnection.PeerConnectionState.CLOSED -> emitter.onViewerWebRtcStateChanged(false)
-                            else -> Unit
-                        }
-                    }
-
-                    override fun onSignalingChange(s: PeerConnection.SignalingState) = Unit
-                    override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) = Unit
-                    override fun onIceConnectionReceivingChange(r: Boolean) = Unit
-                    override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) = Unit
-                    override fun onIceCandidatesRemoved(c: Array<out IceCandidate>) = Unit
-                    override fun onRemoveStream(stream: MediaStream) = Unit
-                    override fun onDataChannel(dc: DataChannel) = Unit
-                    override fun onRenegotiationNeeded() = Unit
-                }) ?: return
-
-                viewerPeerConnection = pc
-                pc.setRemoteDescription(
-                    simpleSdpObserver(
-                        onSuccess = {
-                            viewerRemoteDescReady = true
-                            flushPendingIceCandidates(hostId, pc)
-                            val constraints = MediaConstraints().apply {
-                                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
-                            }
-                            pc.createAnswer(object : SdpObserver {
-                                override fun onCreateSuccess(answer: SessionDescription) {
-                                    pc.setLocalDescription(
-                                        simpleSdpObserver(
-                                            onSuccess = {
-                                                emitter.onSendSignal(
-                                                    toUserId = hostId,
-                                                    type = "answer",
-                                                    payload = JSONObject().apply {
-                                                        put("type", "answer")
-                                                        put("sdp", answer.description)
-                                                    }
-                                                )
-                                            },
-                                            onFailure = { err -> Log.w(TAG, "Viewer setLocalDescription(answer) failed: $err") }
-                                        ),
-                                        answer
-                                    )
-                                }
-
-                                override fun onCreateFailure(err: String?) {
-                                    Log.w(TAG, "Viewer createAnswer failed: $err")
-                                }
-
-                                override fun onSetSuccess() = Unit
-                                override fun onSetFailure(err: String?) = Unit
-                            }, constraints)
-                        },
-                        onFailure = { err -> Log.w(TAG, "Viewer setRemoteDescription(offer) failed: $err") }
-                    ),
-                    SessionDescription(SessionDescription.Type.OFFER, sdp)
+            LiveSignalParser.SIGNAL_OFFER -> {
+                val parsed = parseSdpSignal(signal.payloadJson, defaultType = LiveSignalParser.SIGNAL_OFFER) ?: return
+                handleViewerOffer(
+                    hostId = hostId,
+                    parsedOffer = parsed,
+                    iceServers = CallsApiService.defaultStunServers,
+                    iceCandidatePoolSize = 2,
+                    emitter = emitter
                 )
             }
 
-            "ice" -> {
+            LiveSignalParser.SIGNAL_ICE -> {
                 val candidate = parseIceCandidate(signal.payloadJson) ?: return
                 val pc = viewerPeerConnection
-                if (pc != null && viewerRemoteDescReady) {
-                    pc.addIceCandidate(candidate)
+                if (pc != null && (viewerRemoteDescReady || pc.remoteDescription != null)) {
+                    try {
+                        pc.addIceCandidate(candidate)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Viewer addIceCandidate failed: ${e.message}")
+                    }
                 } else {
                     pendingIceByPeer.getOrPut(hostId) { mutableListOf() }.add(candidate)
                 }
@@ -380,13 +545,30 @@ class LiveBroadcastManager(private val appContext: Context) {
         }
     }
 
-    private fun createHostOfferForViewer(viewerId: Long, emitter: LiveSignalEmitter) {
+    private fun closeViewerPeer() {
+        viewerPeerConnection?.let { pc ->
+            try {
+                pc.close()
+                pc.dispose()
+            } catch (_: Exception) {
+            }
+        }
+        viewerPeerConnection = null
+    }
+
+    private fun createHostOfferForViewer(
+        viewerId: Long,
+        escalateTurn: Boolean,
+        iceServers: List<IceServerEntry>,
+        iceCandidatePoolSize: Int,
+        emitter: LiveSignalEmitter
+    ) {
         val f = factory ?: return
         closeHostViewerPeer(viewerId)
 
-        val pc = f.createPeerConnection(buildRtcConfig(), object : PeerConnection.Observer {
+        val pc = f.createPeerConnection(buildRtcConfig(iceServers, iceCandidatePoolSize), object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
-                emitter.onSendSignal(viewerId, "ice", candidate.toPayloadJson())
+                emitter.onSendSignal(viewerId, LiveSignalParser.SIGNAL_ICE, candidate.toPayloadJson())
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
@@ -415,6 +597,7 @@ class LiveBroadcastManager(private val appContext: Context) {
 
         localAudioTrackInternal?.let { pc.addTrack(it, listOf(STREAM_ID)) }
         localVideoTrackInternal?.let { pc.addTrack(it, listOf(STREAM_ID)) }
+        capHostVideoSender(pc)
 
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
@@ -431,12 +614,14 @@ class LiveBroadcastManager(private val appContext: Context) {
                 pc.setLocalDescription(
                     simpleSdpObserver(
                         onSuccess = {
+                            capHostVideoSender(pc)
                             emitter.onSendSignal(
                                 toUserId = viewerId,
-                                type = "offer",
+                                type = LiveSignalParser.SIGNAL_OFFER,
                                 payload = JSONObject().apply {
-                                    put("type", "offer")
+                                    put("type", LiveSignalParser.SIGNAL_OFFER)
                                     put("sdp", offer.description)
+                                    put("escalate_turn", escalateTurn)
                                 }
                             )
                         },
@@ -455,6 +640,22 @@ class LiveBroadcastManager(private val appContext: Context) {
         }, constraints)
     }
 
+    private fun capHostVideoSender(pc: PeerConnection) {
+        try {
+            val videoSender = pc.senders.firstOrNull { it.track()?.kind() == "video" } ?: return
+            val params = videoSender.parameters ?: return
+            val encodings = params.encodings ?: return
+            if (encodings.isEmpty()) return
+            encodings.forEach { enc ->
+                enc.maxBitrateBps = MAX_VIDEO_BITRATE_BPS
+                enc.maxFramerate = CAPTURE_FPS
+            }
+            videoSender.parameters = params
+        } catch (e: Exception) {
+            Log.w(TAG, "capHostVideoSender warning: ${e.message}")
+        }
+    }
+
     private fun flushPendingIceCandidates(peerId: Long, pc: PeerConnection) {
         val queued = pendingIceByPeer.remove(peerId) ?: return
         queued.forEach { candidate ->
@@ -470,10 +671,11 @@ class LiveBroadcastManager(private val appContext: Context) {
         isCameraEnabled = enabled
         localVideoTrackInternal?.setEnabled(enabled)
         try {
+            val capturer = videoCapturer ?: return
             if (enabled && isCapturing.get()) {
-                videoCapturer?.startCapture(CAPTURE_WIDTH, CAPTURE_HEIGHT, CAPTURE_FPS)
+                startCapturerWithFallback(capturer)
             } else if (!enabled && isCapturing.get()) {
-                videoCapturer?.stopCapture()
+                capturer.stopCapture()
             }
         } catch (e: Exception) {
             Log.w(TAG, "setCameraEnabled($enabled) warning: ${e.message}")
@@ -535,12 +737,7 @@ class LiveBroadcastManager(private val appContext: Context) {
         hostRemoteDescReady.clear()
         pendingIceByPeer.clear()
 
-        try {
-            viewerPeerConnection?.close()
-            viewerPeerConnection?.dispose()
-        } catch (_: Exception) {
-        }
-        viewerPeerConnection = null
+        closeViewerPeer()
 
         try {
             videoCapturer?.stopCapture()
@@ -602,15 +799,38 @@ class LiveBroadcastManager(private val appContext: Context) {
         _cameraError.value = null
     }
 
-    private fun buildRtcConfig(): PeerConnection.RTCConfiguration {
-        val iceServers = CallsApiService.defaultStunServers.map { entry ->
-            PeerConnection.IceServer.builder(entry.urls).createIceServer()
+    private fun startCapturerWithFallback(capturer: CameraVideoCapturer): Boolean {
+        return try {
+            capturer.startCapture(CAPTURE_WIDTH, CAPTURE_HEIGHT, CAPTURE_FPS)
+            true
+        } catch (primaryErr: Exception) {
+            Log.w(TAG, "720x1280@${CAPTURE_FPS}fps failed (${primaryErr.message}); retrying 480x640")
+            try {
+                capturer.startCapture(FALLBACK_CAPTURE_WIDTH, FALLBACK_CAPTURE_HEIGHT, CAPTURE_FPS)
+                true
+            } catch (fallbackErr: Exception) {
+                Log.e(TAG, "480x640@${CAPTURE_FPS}fps fallback failed: ${fallbackErr.message}", fallbackErr)
+                false
+            }
+        }
+    }
+
+    private fun buildRtcConfig(
+        entries: List<IceServerEntry> = CallsApiService.defaultStunServers,
+        iceCandidatePoolSize: Int = 2
+    ): PeerConnection.RTCConfiguration {
+        val safeEntries = if (entries.isNotEmpty()) entries else CallsApiService.defaultStunServers
+        val iceServers = safeEntries.map { entry ->
+            val builder = PeerConnection.IceServer.builder(entry.urls)
+            if (!entry.username.isNullOrBlank()) builder.setUsername(entry.username)
+            if (!entry.credential.isNullOrBlank()) builder.setPassword(entry.credential)
+            builder.createIceServer()
         }
         return PeerConnection.RTCConfiguration(iceServers).apply {
             iceTransportsType = PeerConnection.IceTransportsType.ALL
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-            iceCandidatePoolSize = 2
+            this.iceCandidatePoolSize = iceCandidatePoolSize.coerceIn(0, 10)
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
@@ -664,13 +884,6 @@ class LiveBroadcastManager(private val appContext: Context) {
         }
         val fallback = deviceNames.firstOrNull() ?: return null
         return enumerator.createCapturer(fallback, null)
-    }
-
-    private fun parseSdpFromPayload(payloadJson: String): String? = try {
-        val obj = JSONObject(payloadJson)
-        obj.optString("sdp").ifBlank { null }
-    } catch (_: Exception) {
-        null
     }
 
     private fun parseIceCandidate(payloadJson: String): IceCandidate? {

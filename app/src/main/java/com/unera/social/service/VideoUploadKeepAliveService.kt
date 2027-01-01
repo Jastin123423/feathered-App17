@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.unera.social.R
+import com.unera.social.notifications.NotificationIconHelper
 
 /**
  * Foreground keep-alive service (`dataSync`) that holds a partial CPU WakeLock and WifiLock
@@ -130,7 +131,7 @@ class VideoUploadKeepAliveService : Service() {
 
     private fun buildNotification(status: String, progress: Int): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .apply { NotificationIconHelper.applyAppIcon(this@VideoUploadKeepAliveService, this) }
             .setContentTitle("Uploading your post…")
             .setContentText(status)
             .setOngoing(true)

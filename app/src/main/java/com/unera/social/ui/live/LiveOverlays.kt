@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,10 +45,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CardGiftcard
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.MoreVert
@@ -110,6 +113,7 @@ fun LiveTopOverlay(
     isFollowLoading: Boolean,
     onFollowClick: () -> Unit,
     onCloseClick: () -> Unit,
+    onViewerCountClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isLiveActive = status == LiveStreamStatus.LIVE
@@ -293,37 +297,52 @@ fun LiveTopOverlay(
                     )
                 }
 
-                // Real-time viewer count chip (always exact backend count)
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(LiveGlassDark)
-                        .padding(horizontal = 9.dp, vertical = 4.dp)
-                        .testTag("live_viewer_count"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                // Real-time viewer count chip (always exact backend count; tappable for host/mods)
+                Box(
+                    modifier = if (onViewerCountClick != null) {
+                        Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onViewerCountClick
+                            )
+                    } else {
+                        Modifier
+                    },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Visibility,
-                        contentDescription = "Viewers",
-                        tint = Color.White,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    AnimatedContent(
-                        targetState = formattedViewerCount,
-                        transitionSpec = {
-                            (fadeIn(tween(200)) + slideInVertically { it / 2 }) togetherWith
-                                (fadeOut(tween(150)) + slideOutVertically { -it / 2 })
-                        },
-                        label = "viewer_count_anim"
-                    ) { countText ->
-                        Text(
-                            text = countText,
-                            color = Color.White,
-                            fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(LiveGlassDark)
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                            .testTag("live_viewer_count"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = "Viewers",
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp)
                         )
+                        AnimatedContent(
+                            targetState = formattedViewerCount,
+                            transitionSpec = {
+                                (fadeIn(tween(200)) + slideInVertically { it / 2 }) togetherWith
+                                    (fadeOut(tween(150)) + slideOutVertically { -it / 2 })
+                            },
+                            label = "viewer_count_anim"
+                        ) { countText ->
+                            Text(
+                                text = countText,
+                                color = Color.White,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp
+                            )
+                        }
                     }
                 }
             }
@@ -774,6 +793,8 @@ fun LiveBottomToolbar(
     onOptionsClick: () -> Unit,
     walletEnabled: Boolean,
     shareConfirmationVisible: Boolean,
+    onOpenChatSheet: () -> Unit = {},
+    onEndBroadcastClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -816,7 +837,7 @@ fun LiveBottomToolbar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Comment input pill
+            // Wide comment input pill matching web layout: inline Send when typing, Chat sheet icon when empty
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -824,7 +845,7 @@ fun LiveBottomToolbar(
                     .clip(RoundedCornerShape(50))
                     .background(LiveGlassDark)
                     .border(0.5.dp, LiveGlassBorder, RoundedCornerShape(50))
-                    .padding(start = 16.dp, end = 4.dp),
+                    .padding(start = 14.dp, end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
@@ -834,7 +855,8 @@ fun LiveBottomToolbar(
                             color = Color.White.copy(alpha = 0.65f),
                             fontFamily = InterFontFamily,
                             fontSize = 14.sp,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     BasicTextField(
@@ -868,54 +890,38 @@ fun LiveBottomToolbar(
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                } else {
+                    IconButton(
+                        onClick = onOpenChatSheet,
+                        modifier = Modifier.testTag("live_open_chat_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ChatBubbleOutline,
+                            contentDescription = "Open full live chat",
+                            tint = Color.White.copy(alpha = 0.8f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
             }
 
-            // Heart / quick reaction button
-            IconButton(
-                onClick = onQuickHeartTap,
-                modifier = Modifier
-                    .background(LiveRed.copy(alpha = 0.9f), CircleShape)
-                    .testTag("live_heart_btn")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Favorite,
-                    contentDescription = "Send heart reaction",
-                    tint = Color.White,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-
-            // Multi-reaction picker toggle
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(if (showReactionPicker) Color.White.copy(alpha = 0.28f) else LiveGlassDark)
-                    .border(0.5.dp, LiveGlassBorder, CircleShape)
-                    .clickable(onClick = onToggleReactionPicker)
-                    .testTag("live_reaction_picker_toggle"),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(text = "🔥", fontSize = 18.sp)
-            }
-
-            // Gift button (opens sheet showing disabled wallet state when walletEnabled == false)
-            IconButton(
-                onClick = onGiftClick,
-                modifier = Modifier
-                    .background(LiveGlassDark, CircleShape)
-                    .border(0.5.dp, LiveGlassBorder, CircleShape)
-                    .alpha(if (walletEnabled) 1f else 0.72f)
-                    .testTag("live_gift_btn")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.CardGiftcard,
-                    contentDescription = "Open gifts",
-                    tint = if (walletEnabled) Color(0xFFFFD166) else Color.White.copy(alpha = 0.8f),
-                    modifier = Modifier.size(21.dp)
-                )
+            // Gift button (viewers only — mirrors web LiveStreamModal)
+            if (!isBroadcaster) {
+                IconButton(
+                    onClick = onGiftClick,
+                    modifier = Modifier
+                        .background(LiveGlassDark, CircleShape)
+                        .border(0.5.dp, LiveGlassBorder, CircleShape)
+                        .alpha(if (walletEnabled) 1f else 0.78f)
+                        .testTag("live_gift_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CardGiftcard,
+                        contentDescription = "Open gifts",
+                        tint = if (walletEnabled) Color(0xFFFFD166) else Color(0xFFFFD166).copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
 
             // Share button
@@ -930,23 +936,77 @@ fun LiveBottomToolbar(
                     imageVector = Icons.Rounded.Share,
                     contentDescription = "Share live stream",
                     tint = Color.White,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
 
-            if (isBroadcaster) {
+            // Compact heart burst + reaction picker chevron toggle directly above (zero touch-target overlap)
+            Box(contentAlignment = Alignment.Center) {
                 IconButton(
-                    onClick = onOptionsClick,
+                    onClick = onQuickHeartTap,
                     modifier = Modifier
-                        .background(LiveGlassDark, CircleShape)
-                        .border(0.5.dp, LiveGlassBorder, CircleShape)
-                        .testTag("live_options_btn")
+                        .background(LiveRed.copy(alpha = 0.92f), CircleShape)
+                        .testTag("live_heart_btn")
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = "Broadcast options",
+                        imageVector = Icons.Rounded.Favorite,
+                        contentDescription = "Send heart reaction",
                         tint = Color.White,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .offset(y = (-48).dp)
+                        .size(48.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onToggleReactionPicker
+                        )
+                        .testTag("live_reaction_picker_toggle"),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(bottom = 2.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(if (showReactionPicker) Color.White else Color(0xCC18191C))
+                            .border(0.75.dp, LiveGlassBorder, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = "More reactions",
+                            tint = if (showReactionPicker) Color.Black else Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+
+            // Broadcaster End button (matches web)
+            if (isBroadcaster && onEndBroadcastClick != null) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(LiveRed)
+                        .clickable(onClick = onEndBroadcastClick)
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .testTag("live_end_toolbar_btn"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "End",
+                        color = Color.White,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1
                     )
                 }
             }

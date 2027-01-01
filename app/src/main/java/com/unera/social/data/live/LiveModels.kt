@@ -72,11 +72,13 @@ data class LiveStreamSession(
     val r2RecordingEnabled: Boolean = true,
     val r2RecordingStatus: String? = null,
     val reactionCounts: Map<LiveReactionType, Long> = emptyMap(),
+    val peakViewers: Int = 0,
+    val likesCount: Long = 0L,
     val walletEnabled: Boolean = false,
     val walletDisabledReason: String = "Virtual gifts and wallets are not enabled on this server yet."
 ) {
     val totalReactions: Long
-        get() = reactionCounts.values.sum()
+        get() = maxOf(likesCount, reactionCounts.values.sum())
 
     val isReplay: Boolean
         get() = status == LiveStreamStatus.ENDED
@@ -104,9 +106,16 @@ data class LiveSignalEvent(
     val streamId: String,
     val fromUserId: Long,
     val toUserId: Long,
-    val type: String, // "join", "offer", "answer", "ice", "leave"
+    val type: String, // "join_request", "offer", "answer", "ice", "leave"
     val payloadJson: String,
     val createdAtMs: Long = 0L
+)
+
+@Immutable
+data class LiveReactionEvent(
+    val userId: Long,
+    val emoji: String,
+    val count: Int = 1
 )
 
 @Immutable
@@ -167,6 +176,7 @@ data class LiveUiState(
     val isSendingComment: Boolean = false,
     val isFollowRequestInFlight: Boolean = false,
     val isStreamConnectedViaWebRtc: Boolean = false,
+    val hasFirstVideoFrame: Boolean = false,
     val backendNotice: String? = null,
     val errorMessage: String? = null,
     val kickedOrBlockedMessage: String? = null,

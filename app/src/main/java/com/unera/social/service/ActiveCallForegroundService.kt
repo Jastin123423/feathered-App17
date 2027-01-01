@@ -20,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import com.unera.social.MainActivity
 import com.unera.social.R
+import com.unera.social.notifications.NotificationIconHelper
 
 /**
  * Foreground service keeping voice & video calls alive (socket, WebRTC media, CPU, Wi-Fi)
@@ -186,7 +187,7 @@ class ActiveCallForegroundService : Service() {
         ).setIsVideo(isVideo)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_feather_logo)
+            .apply { NotificationIconHelper.applyAppIcon(this@ActiveCallForegroundService, this) }
             .setColor(0xFF1877F2.toInt())
             .setContentTitle(peerName)
             .setContentText(statusText)

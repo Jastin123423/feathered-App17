@@ -557,13 +557,8 @@ object OfflineLocalNotificationManager {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val largeIcon = runCatching {
-            BitmapFactory.decodeResource(appCtx.resources, R.drawable.app_icon)
-                ?: BitmapFactory.decodeResource(appCtx.resources, R.drawable.ic_feathered_splash_logo)
-        }.getOrNull()
-
         val builder = NotificationCompat.Builder(appCtx, channelId)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .apply { NotificationIconHelper.applyAppIcon(appCtx, this) }
             .setColor(FEATHERED_BRAND_BLUE)
             .setContentTitle(type.title)
             .setContentText(type.message)
@@ -573,10 +568,6 @@ object OfflineLocalNotificationManager {
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentPendingIntent)
-
-        if (largeIcon != null) {
-            builder.setLargeIcon(largeIcon)
-        }
 
         return try {
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
